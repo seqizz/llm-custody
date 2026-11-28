@@ -60,6 +60,7 @@ nix run .#pi -- --mount /srv/data                 # extra tree as a synced copy,
 nix run .#pi -- --mount-ro ~/.ssh:/home/user/.ssh # read-only, explicit target
 nix run .#pi -- --mount-full /srv/scratch         # real tree, writes hit the host
 nix run .#pi -- --allow-domain github.com         # extra whitelisted domain
+nix run .#pi -- --mcp-profile ro                  # serve the mcpctl profile ro to the agent
 nix run .#pi -- --mask 'secrets/*'                # hide paths from the jail
 nix run .#pi -- --pwd-full                        # launch directory as the real tree, no copy
 nix run .#pi -- --continue                        # resume the last session
@@ -67,6 +68,18 @@ nix run .#pi -- --dry-run                         # print what would happen
 ```
 
 `--help` lists every flag.
+
+## MCP servers
+
+`mcpctl`, a separate host tool, serves MCP servers (GitLab, Jira, ...)
+through Unix sockets, with the credentials kept in its host daemon. Name a
+profile with `--mcp-profile NAME` (repeatable) and the agent gets exactly
+those profiles for this launch: mcpctl registers them in the jail's config
+directory, and a launch without `--mcp-profile` removes what an earlier one
+registered. The profile's socket directory is mounted read-only and its
+`files/` directory read-write, both at their host paths. mcpctl is taken
+from `$LLMCUSTODY_MCPCTL` or `PATH`; without it, `--mcp-profile` refuses to
+launch and everything else works as before.
 
 ## Managing running sessions
 

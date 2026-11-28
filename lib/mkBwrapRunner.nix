@@ -101,6 +101,8 @@ pkgs.writeShellApplication {
     # session's whitelist can tag each name with where it came from.
     FILE_DOMAINS=()
     EXTRA_MOUNTS=()
+    # --mcp-profile NAME: the mcpctl profiles this launch serves the tool.
+    MCP_NAMES=()
     MASK_PATTERNS=()
     ENV_PAIRS=()
     TOOL_ARGS=()
@@ -157,6 +159,9 @@ pkgs.writeShellApplication {
     # Same reason: where skills land in the sandbox (tools.nix skillsDir),
     # so the --dry-run summary can fold their binds into one row.
     SKILLS_GUEST_DIR="/home/user/${toolDefaults.skillsDir}"
+    # Same reason: where the state dir is bound in the sandbox, which an MCP
+    # profile's same-path bind must not land in (lib/mcp.sh).
+    CONFIG_GUEST_DIR="/home/user/${toolDefaults.configDirName}"
 
     # Colours and the log/vlog/warn/err/hint/die helpers everything the
     # runner says about itself goes through, from lib/log.sh, shared with
@@ -210,6 +215,14 @@ pkgs.writeShellApplication {
                              While the session runs: RUNDIR/domain or
                              'llm-custody domain', or the agent's own
                              custody-request --domain once you approve it
+      --mcp-profile NAME    Serve the mcpctl profile NAME to the tool
+                             (repeatable). Each launch gets exactly the
+                             profiles it names: mcpctl registers them in the
+                             jail's config directory and unregisters every
+                             other one, also when --mcp-profile is not
+                             given. The profile's s/ directory is bound
+                             read-only and s/files read-write, both at
+                             their host paths
       --env KEY=VAL         Pass environment variable into the sandbox (repeatable)
       --x11                 Allow X11/Wayland clipboard access by passing
                              DISPLAY/XAUTHORITY/WAYLAND_DISPLAY and binding
@@ -287,6 +300,8 @@ pkgs.writeShellApplication {
       LLMCUSTODY_STATE_DIR  Default for --state-dir
       LLMCUSTODY_TOOLBOX_DIR
                             Default for --toolbox-dir
+      LLMCUSTODY_MCPCTL     The mcpctl binary for --mcp-profile (default:
+                             mcpctl from PATH)
       LLMCUSTODY_USERVAR    1/0 forces the WezTerm user-var emission that is
                              otherwise only done when WezTerm is detected
       TMPDIR                Default for --tmpdir
@@ -323,6 +338,7 @@ pkgs.writeShellApplication {
         --pwd-ro|--pwd-limited|--pwd-nogit|--pwd-overlay|--pwd-full)
                          PWD_MODE="''${1#--pwd-}"; shift ;;
         --allow-domain)  need_arg "$@"; EXTRA_DOMAINS+=("$2"); shift 2 ;;
+        --mcp-profile)   need_arg "$@"; MCP_NAMES+=("$2"); shift 2 ;;
         --env)           need_arg "$@"; ENV_PAIRS+=("$2"); shift 2 ;;
         # Refused by name, with the --pwd-MODE / --mount-MODE spelling to
         # use: an unknown flag is forwarded to the tool, whose own error
@@ -646,6 +662,15 @@ pkgs.writeShellApplication {
       ${launcherOut.bootstrapScript}
     }
     [ "$DRYRUN" = "1" ] || run_bootstrap
+
+    # MCP profiles from mcpctl (mcp_sync, mcp_bind_args, mcp_level_colour),
+    # from lib/mcp.sh. Synced after the bootstrap, because mcpctl writes its
+    # registrations into files the bootstrap creates (claude's .claude.json),
+    # and before anything slow starts, so an unknown profile fails the
+    # launch at once. --selftest runs a probe instead of the tool and leaves
+    # the registrations alone.
+    ${builtins.readFile ./mcp.sh}
+    [ "$SELFTEST" = "1" ] || mcp_sync
 
     if [ ! -d "$LLMCUSTODY_TMPDIR" ]; then
       die "tmpdir '$LLMCUSTODY_TMPDIR' does not exist"
@@ -1826,6 +1851,9 @@ pkgs.writeShellApplication {
     DRY_MOUNT_HOSTS=()
     DRY_MOUNT_GUESTS=()
     DRY_MOUNT_MODES=()
+    # Guest path of every extra mount, which an MCP profile's bind must not
+    # overlap (mcp_bind_args).
+    EXTRA_MOUNT_GUESTS=()
     for spec in "''${EXTRA_MOUNTS[@]+"''${EXTRA_MOUNTS[@]}"}"; do
       mmode="''${spec##*:}"
       paths="''${spec%:*}"
@@ -1858,6 +1886,7 @@ pkgs.writeShellApplication {
         guestpath="$WORKSPACE_ROOT/$guestpath"
       fi
       EXTRA_MOUNT_COUNT=$((EXTRA_MOUNT_COUNT+1))
+      EXTRA_MOUNT_GUESTS+=("$guestpath")
       EXTRA_MOUNT_MODES="$EXTRA_MOUNT_MODES $(jail_mode_label "$mmode")"
       if [ "$DRYRUN" = "1" ]; then
         log "would mount $hostpath at $guestpath (mode $(jail_mode_label "$mmode"); nothing copied for --dry-run)"
@@ -1886,6 +1915,13 @@ pkgs.writeShellApplication {
     if [ "$PWD_DIRECT" = "1" ]; then
       jail_mask_binds "$WORKSPACE_HOST" "$WORKSPACE_GUEST" "the workspace"
     fi
+
+    # MCP profile directories, bound by bwrap at their host paths like the
+    # toolbox and the skills rather than attached in the holder: they are
+    # not operator trees to copy, sync or mask, and the jail must never get
+    # write access to the s/ directory host tools execute from. Fixed for
+    # the session; another profile needs a relaunch.
+    mcp_bind_args
 
     if [ "$SELFTEST" = "1" ]; then
       # Run the *entire* runtime chain (netns holder, slirp4netns, dnsmasq,
@@ -2156,6 +2192,7 @@ pkgs.writeShellApplication {
     if [ "$DRYRUN" = "1" ]; then
       print_card
       dry_mask_report
+      dry_mcp_report
       dry_section "allowed domains"
       for d in "''${ALLOWED_DOMAINS[@]}" "''${EXTRA_DOMAINS[@]+"''${EXTRA_DOMAINS[@]}"}"; do
         dry_line "$d"

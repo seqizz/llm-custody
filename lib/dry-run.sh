@@ -6,7 +6,8 @@
 # Runner-only, interpolated into lib/mkBwrapRunner.nix (no Nix
 # interpolation in here); reads the runner's resolved state at call time
 # (MASK_PATTERNS, PWD_DIRECT, WORKSPACE_HOST/GUEST, the DRY_MOUNT_* arrays,
-# BWRAP_ARGS, RUNDIR, SKILLS_GUEST_DIR) plus the colours from lib/log.sh.
+# the MCP_* arrays, BWRAP_ARGS, RUNDIR, SKILLS_GUEST_DIR) plus the colours
+# from lib/log.sh and mcp_level_colour from lib/mcp.sh.
 #
 # Sections print whatever the verbosity: a dry run exists to show them.
 
@@ -58,6 +59,20 @@ dry_mask_report() {
   dry_mask_kind delete "to delete from the copies"
   dry_mask_kind shadow "to shadow with empty binds"
   for i in "${notes[@]}"; do dry_line "$i"; done
+}
+
+# The MCP profiles mcpctl reported for --mcp-profile, with the two binds
+# of each.
+# mcpctl ran with --dry-run, so no registration was written either.
+dry_mcp_report() {
+  local i
+  [ "${#MCP_PROFILES[@]}" -gt 0 ] || return 0
+  dry_section "mcp profiles (registered in the config directory at launch, not for --dry-run)"
+  for i in "${!MCP_PROFILES[@]}"; do
+    dry_line "$(mcp_level_colour "${MCP_LEVELS[$i]}")${MCP_PROFILES[$i]}${C_RESET} (${MCP_LEVELS[$i]}): ${MCP_SUMMARIES[$i]:-nothing served}"
+    dry_line "  ro ${MCP_MOUNTS[$i]}"
+    dry_line "  rw ${MCP_FILES[$i]}"
+  done
 }
 
 # One section of dry_mask_report: every tree of KIND, merged. Reads the
@@ -233,6 +248,7 @@ dry_bwrap_summary() {
   local -a unshare=() flags=() fs=() remount=() unset_vars=() other=() overlay=()
   local -a b_kind=() b_src=() b_dst=() env_k=() env_v=()
   local -a ro_same=() rw_same=() ro_lines=() rw_lines=() docks=() skill_dirs=()
+  local -a mcp_binds=()
 
   DRY_COLS=$(dry_cols)
 
@@ -345,6 +361,12 @@ dry_bwrap_summary() {
       continue
       ;;
     esac
+    # MCP profile binds have source and target equal, so they would
+    # otherwise be folded in with the other same-path binds.
+    if dry_is_mcp_bind "$a" "$b"; then
+      mcp_binds+=("${b_kind[$k]} $(dry_short "$b")")
+      continue
+    fi
     if [ "${b_kind[$k]}" = "rw" ] && [[ " ${remount[*]} " == *" $b "* ]]; then
       docks+=("$b")
     elif [ "$a" = "$b" ]; then
@@ -391,6 +413,7 @@ dry_bwrap_summary() {
     a=""
   done
   [ "$masks" -eq 0 ] || dry_row masks "$masks empty ro bind(s) over --mask matches"
+  [ "${#mcp_binds[@]}" -eq 0 ] || dry_pack mcp ", " "${mcp_binds[@]}"
 
   if [ $((skills_rw + skills_ro)) -gt 0 ]; then
     if [ "$skills_ro" -eq 0 ]; then
@@ -411,6 +434,17 @@ dry_bwrap_summary() {
   [ "${#unset_vars[@]}" -eq 0 ] || dry_pack unset " " "${unset_vars[@]}"
   [ -z "$cwd" ] || dry_row cwd "$cwd"
   [ "${#other[@]}" -eq 0 ] || dry_pack other "  " "${other[@]}"
+}
+
+# Whether a bind from SRC to DST is one of mcp_bind_args: an MCP profile
+# directory or its files directory, bound at its own path.
+dry_is_mcp_bind() {
+  local i
+  [ "$1" = "$2" ] || return 1
+  for i in "${!MCP_MOUNTS[@]}"; do
+    if [ "$2" = "${MCP_MOUNTS[$i]}" ] || [ "$2" = "${MCP_FILES[$i]}" ]; then return 0; fi
+  done
+  return 1
 }
 
 # Where the skill binds come from: their source dirs with a count each,

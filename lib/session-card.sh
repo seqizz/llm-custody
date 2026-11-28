@@ -2,8 +2,9 @@
 # --dry-run), describing the sandbox this run is about to enter.
 # Interpolated into lib/mkBwrapRunner.nix (no Nix interpolation in here);
 # reads the runner's resolved settings at call time (workspace, its mode,
-# network filter, mounts, masks, limits, toolbox, flags, state dir) plus
-# the colours from lib/log.sh and JAIL_MARK from lib/session-publish.sh.
+# network filter, mounts, MCP profiles, masks, limits, toolbox, flags,
+# state dir) plus the colours from lib/log.sh, JAIL_MARK from
+# lib/session-publish.sh and mcp_level_colour from lib/mcp.sh.
 
 # Session card: one block, printed last, describing what the sandbox
 # this run is about to enter actually looks like. It is here for the
@@ -16,7 +17,7 @@ card_row() {
 }
 
 print_card() {
-  local ws_line net_line mode_line mounts_line extras tb_entry tb_count=0
+  local ws_line net_line mode_line mounts_line extras tb_entry tb_count=0 i
 
   ws_line="$WORKSPACE_HOST ${C_DIM}->${C_RESET} $WORKSPACE_GUEST"
 
@@ -53,6 +54,10 @@ print_card() {
   card_row mode "$mode_line"
   card_row network "$net_line"
   card_row mounts "$mounts_line"
+  # One row per MCP profile, the name coloured by the most it may do.
+  for i in "${!MCP_PROFILES[@]}"; do
+    card_row mcp "$(mcp_level_colour "${MCP_LEVELS[$i]}")${MCP_PROFILES[$i]}${C_RESET}: ${MCP_SUMMARIES[$i]:-nothing served}"
+  done
   [ -n "$LIMITS_DESC" ] && card_row limits "$LIMITS_DESC"
   # Only when it has something in it: an empty toolbox is the normal case
   # and a row saying so on every launch is noise. No nullglob - an

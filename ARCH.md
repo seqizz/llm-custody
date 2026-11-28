@@ -132,6 +132,7 @@ llm-custody launch <tool> [options] [-- tool-args...]
 | `--mount-MODE HOSTPATH[:GUESTPATH]` | Extra mount (repeatable), MODE one of `ro`, `limited`, `nogit`, `overlay`, `full` (see [Tree modes](#tree-modes)). Every mount has its own mode, independent of the launch directory. A single file is always bound directly. Detachable while the session runs when GUESTPATH is directly under `/workspace` or `/mnt`, see [Live mounts](#live-mounts) | `/workspace/<basename HOSTPATH>` |
 | `--mount HOSTPATH[:GUESTPATH]` | Same as `--mount-limited` | `/workspace/<basename HOSTPATH>` |
 | `--allow-domain DOMAIN` | Add domain to network whitelist (repeatable) | tool defaults |
+| `--mcp-profile NAME` | Serve the mcpctl profile NAME to the tool (repeatable). The launch gets exactly the profiles it names, and one without `--mcp-profile` drops earlier registrations (see [MCP servers](#mcp-servers)) | - |
 | `--env KEY=VAL` | Pass environment variable into the sandbox (repeatable) | - |
 | `--x11` | Allow X11/Wayland clipboard access; without it, display vars are stripped so terminals use OSC 52 | off |
 | `--pwd-MODE` | How the jail sees the launch directory, same five modes: `--pwd-ro`, `--pwd-limited`, `--pwd-nogit`, `--pwd-overlay`, `--pwd-full` (see [Tree modes](#tree-modes)) | `--pwd-limited` |
@@ -168,7 +169,8 @@ Environment: `LLMCUSTODY_PROFILE`, `LLMCUSTODY_STATE_DIR` and
 `--toolbox-dir`, `LLMCUSTODY_USERVAR=1|0` forces the WezTerm user-var
 emission, `LLMCUSTODY_NOTIFY_HOOK` replaces the desktop notification sent
 when an agent starts waiting on a request (empty disables it, see below),
-`NO_COLOR` disables coloured output, and `PAGER` is used for the `d` answer
+`LLMCUSTODY_MCPCTL` names the mcpctl binary `--mcp-profile` uses (default:
+`mcpctl` from PATH), `NO_COLOR` disables coloured output, and `PAGER` is used for the `d` answer
 at the sync prompt.
 
 Shell completions for bash, zsh and fish ship in the package under
@@ -857,6 +859,66 @@ The launcher is published as the `llm_custody_domain` user var and as
 `$XDG_RUNTIME_DIR/llm-custody/<pid>.domain` / `current.domain`, all only
 when the network filter is on.
 
+### MCP servers
+
+`mcpctl` is a separate host tool that serves MCP servers (GitLab, Jira, ...)
+to agents through Unix sockets; the credentials stay in its host daemon. A
+profile is a named set of servers and rights, and its client directory
+`s/` holds one socket per server, a static relay binary `s/mcpctl` and
+`s/files/` for file exchange. llm-custody mounts that directory and lets
+mcpctl write the registration (`<s>/mcpctl connect <s>/<server>.sock`)
+into the jail's config directory:
+
+```bash
+nix run .#claude -- --mcp-profile ro                        # one profile
+nix run .#claude -- --mcp-profile ro --mcp-profile jira     # several
+```
+
+The code is `lib/mcp.sh`, interpolated into the runner like the other
+runner-only shell files. On every launch, after the tool's bootstrap
+(claude's `.claude.json` has to exist first), the runner calls
+
+```
+mcpctl profile assign <tool> --config-dir <state dir> [NAME...]
+```
+
+which makes the named profiles exactly the set registered in that state
+dir and prints one `NAME MOUNT FILES LEVEL SUMMARY` line (tab-separated)
+per name. Rules that matter:
+
+- **Per launch, not per profile.** The call is made with zero names too,
+  so a jail launched without `--mcp-profile` loses registrations an
+  earlier launch left behind. When mcpctl is not installed and
+  `--mcp-profile` is not given, nothing is called and nothing is printed.
+  `--mcp-profile` without mcpctl refuses to launch. A failing call is fatal
+  with `--mcp-profile` (mcpctl's own message is shown) and a warning
+  without it.
+- **`s/` read-only, `s/files` read-write.** Host tools bound to the same
+  profile execute `s/mcpctl`, so a jail that could write there could make
+  the host run its code. `s/files` lies inside `s/`, so its rw bind comes
+  after the ro one. The runner refuses a `FILES` path that is not strictly
+  inside `MOUNT`, as given and as resolved.
+- **Same path as on the host.** Servers return artifact paths as host
+  paths, and the registered command names the host path, so both are
+  bound at their host paths with plain bwrap binds, like the toolbox and
+  the skills. They are not operator trees: no copy, sync-back, `--mask` or
+  live detach applies, and another profile needs a relaunch. A `MOUNT`
+  that is not a plain absolute path, or that overlaps the workspace (host
+  or jail path), the `/workspace` and `/mnt` docks, the tool's config
+  directory (host or jail path), `/nix/store` or an extra mount's guest
+  path, is refused.
+- **mcpctl comes from the host.** It is resolved at run time from
+  `$LLMCUSTODY_MCPCTL` or `PATH`, like the host's `nix`: the relay copy in
+  each profile comes from the binary that ran the command, and it has to
+  match the operator's daemon.
+
+The session card has one `mcp` row per profile, its name green for
+read-only access, yellow for write, plain for a profile that serves
+nothing. `--dry-run` passes `--dry-run` to mcpctl (nothing is
+registered), skips the call entirely without `--mcp-profile`, and lists
+both binds of each profile; the `-v` bwrap summary shows them in their
+own `mcp` row. `--selftest` does not call mcpctl.
+
 ### Tree modes
 
 Every tree the jail sees has a mode: the launch directory through
@@ -1235,6 +1297,9 @@ bound paths are visible inside it:
   bound read-only instead, so system-installed tools are available there
   too)
 - `/nix/store` (read-only)
+- With `--mcp-profile`, each profile's mcpctl `s/` directory at its host path
+  (read-only) and `s/files` inside it (read-write), see
+  [MCP servers](#mcp-servers)
 - `/workspace` and `/mnt` themselves are empty directories from the runtime
   dir, bound read-only: the docks a live mount propagates into (see
   [Live mounts](#live-mounts)). Read-only so the agent cannot populate them
@@ -1476,6 +1541,7 @@ whitelisted domains unless you pass `--no-net-filter`.
 |    - parses CLI args                                     |
 |    - runs launchers/<tool>.nix's bootstrapScript         |
 |      directly against the real host state dir            |
+|    - registers --mcp-profile profiles (lib/mcp.sh)       |
 |    - unshare --user --mount --propagation shared [--net]  |
 |      (+ newuidmap/newgidmap) namespace holder             |
 |    - slirp4netns for outbound connectivity                |
@@ -1499,6 +1565,7 @@ whitelisted domains unless you pass `--no-net-filter`.
 |  |  /run/llmcustody-bin <- ro-bind (git wrapper,          | |
 |  |                         custody-request), first on PATH| |
 |  |  /run/custody-request.sock <- bind (broker, ask only)  | |
+|  |  <mcpctl profile>/s <- ro, s/files rw (--mcp-profile) | |
 |  |  seccomp denylist applied at the final execve         | |
 |  |  exec the tool                                        | |
 |  +-------------------------------------------------------+ |

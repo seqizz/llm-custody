@@ -93,6 +93,11 @@ let
       desc = "Add one domain to the network whitelist";
     }
     {
+      flag = "--mcp-profile";
+      arg = "string";
+      desc = "Serve one mcpctl profile to the tool, repeatable";
+    }
+    {
       flag = "--env";
       arg = "string";
       desc = "Set KEY=VAL inside the sandbox";
