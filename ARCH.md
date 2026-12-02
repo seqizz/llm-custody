@@ -404,7 +404,7 @@ has stopped the agent until you answer.
       needs shellcheck for the thing
 
   type 1-2 to approve, 1d-2d to deny, r to refresh, q to quit
-  a approves all (mounts read-only, domains for this session), d denies all
+  a approves all (asks the mode of each mount, domains for this session), d denies all
   text after a denial is the reason the agent gets: 1d not needed, use X
 > 
 ```
@@ -412,8 +412,10 @@ has stopped the agent until you answer.
 Rows are numbered because a request id is a broker pid and a counter
 (`171481.2`) - fine for routing, hopeless to type. It redraws after each
 answer and leaves when the queue empties. `a` and `d` answer every row that
-is on screen, never one that arrived after the list was drawn; `a` uses the
-narrowest mode of each kind, so anything wider is approved by its number.
+is on screen, never one that arrived after the list was drawn; `a` asks the
+mode of every mount row, one at a time and with no default (and the host
+path of a row that named none), then runs the approvals; a domain is allowed
+for the session only, so a persisted one is approved by its number.
 
 That picker lives in the CLI rather than in the terminal integration, which
 is what `Ctrl+Shift+r` runs in a split. WezTerm has a selector widget, but it

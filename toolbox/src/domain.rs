@@ -382,7 +382,7 @@ fn menu_pending(launcher: &Path, layout: &Layout, colour: bool) -> Result<Next> 
                     util::note(e.msg);
                 }
             }
-            Choice::ApproveAll => brokerctl::approve_all(layout, &rows),
+            Choice::ApproveAll => brokerctl::approve_all(layout, &rows)?,
             Choice::DenyAll(reason) => {
                 let reason = if !reason.is_empty() {
                     reason

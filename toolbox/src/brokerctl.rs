@@ -348,20 +348,24 @@ fn ask_path(ask: &str) -> Result<Option<String>> {
     }
 }
 
-/// The mode question for a mount approval. Empty answer means read-only;
-/// `q` backs out without answering the request at all.
-fn ask_mode(path: &str) -> Result<Option<String>> {
+/// The mode question for a mount approval. An empty answer means `default`,
+/// and with none the question is repeated until a mode is typed; `q` backs
+/// out without answering the request at all.
+fn ask_mode(path: &str, default: Option<&str>) -> Result<Option<String>> {
+    let shown = default.map(|d| format!(" [{d}]")).unwrap_or_default();
     loop {
         let prompt = format!(
-            "  mode for {path} [{}] (ro=read-only, full=real tree rw, limited/nogit=synced copy, overlay=cow; q=back): ",
-            proto::DEFAULT_MOUNT_MODE
+            "  mode for {path}{shown} (ro=read-only, full=real tree rw, limited/nogit=synced copy, overlay=cow; q=back): "
         );
         let ans = match util::read_answer(&prompt)? {
             Some(l) => l.to_ascii_lowercase(),
             None => return Ok(None),
         };
         match ans.as_str() {
-            "" => return Ok(Some(proto::DEFAULT_MOUNT_MODE.to_string())),
+            "" => match default {
+                Some(d) => return Ok(Some(d.to_string())),
+                None => util::note("type one of the modes, or q to leave this request pending"),
+            },
             "q" | "quit" => return Ok(None),
             m => match proto::validate_mount_mode(m) {
                 Ok(()) => return Ok(Some(m.to_string())),
@@ -401,22 +405,48 @@ fn parse_scope(line: &str) -> Option<Option<&'static str>> {
     }
 }
 
-/// Approve every row that was on screen when the operator answered, each
-/// with the default of its kind: a mount read-only, a domain for this
-/// session only. Those are the answers of least exposure, which is what an
-/// answer given to several requests at once has to be; anything wider is
-/// approved by its number, where the mode is asked.
+/// Approve every row that was on screen when the operator answered. A
+/// package needs no further answer and a domain is allowed for this session
+/// only. A mount is asked its mode, one row at a time and with no default:
+/// how much of a host tree the jail may change is a decision about that one
+/// tree, and a single keystroke covering several of them must not make it.
+/// A mount that names no path is asked for one first. `q` at either question
+/// leaves that row pending and moves on to the next.
+///
+/// Every question comes before the first approval: a package install can
+/// take a while, and a prompt that only shows up after it is easy to miss.
 ///
 /// The rows are the rendered ones on purpose, not a fresh read of the
 /// queue: a request that arrived after the list was drawn has not been
 /// seen, so it is not part of "all". One failure is reported and the rest
 /// still get their answer.
-pub fn approve_all(layout: &Layout, rows: &[Row]) {
+pub fn approve_all(layout: &Layout, rows: &[Row]) -> Result<()> {
+    let mut plan: Vec<(&Row, String, String)> = Vec::new();
     for r in rows {
-        if let Err(e) = approve(layout, &r.id, "", "") {
+        if r.kind != proto::KIND_MOUNT {
+            plan.push((r, String::new(), String::new()));
+            continue;
+        }
+        let path = if proto::is_mount_name(&r.attr) {
+            ask_path(&r.attr)?
+        } else {
+            Some(String::new())
+        };
+        let mode = match &path {
+            Some(p) => ask_mode(if p.is_empty() { &r.attr } else { p }, None)?,
+            None => None,
+        };
+        match (path, mode) {
+            (Some(path), Some(mode)) => plan.push((r, mode, path)),
+            _ => util::note(format!("{} left pending", describe(&r.kind, &r.attr))),
+        }
+    }
+    for (r, mode, path) in plan {
+        if let Err(e) = approve(layout, &r.id, &mode, &path) {
             util::note(e.msg);
         }
     }
+    Ok(())
 }
 
 /// Deny every row that was on screen, for the same reason and with the same
@@ -537,7 +567,7 @@ fn render(rows: &[Row], colour: bool) {
     };
     println!("  {dim}{hint}{off}");
     println!(
-        "  {dim}a approves all (mounts read-only, domains for this session), d denies all{off}"
+        "  {dim}a approves all (asks the mode of each mount, domains for this session), d denies all{off}"
     );
     println!("  {dim}text after a denial is the reason the agent gets: 1d not needed, use X{off}");
 }
@@ -585,7 +615,10 @@ pub fn answer(layout: &Layout) -> Result<()> {
                     proto::KIND_MOUNT => match ask_path(&rows[i].attr)? {
                         Some(p) => {
                             path = p;
-                            ask_mode(if path.is_empty() { &rows[i].attr } else { &path })?
+                            ask_mode(
+                                if path.is_empty() { &rows[i].attr } else { &path },
+                                Some(proto::DEFAULT_MOUNT_MODE),
+                            )?
                         }
                         None => None,
                     },
@@ -605,7 +638,7 @@ pub fn answer(layout: &Layout) -> Result<()> {
                     util::note(e.msg);
                 }
             }
-            Choice::ApproveAll => approve_all(layout, &rows),
+            Choice::ApproveAll => approve_all(layout, &rows)?,
             Choice::DenyAll(reason) => deny_all(layout, &rows, &reason),
             Choice::Unknown => util::note(format!(
                 "not a choice: {} (want 1-{}, 1d [reason] to deny, a for all, d [reason] to deny all)",
@@ -632,9 +665,9 @@ domain is added to that jail's network whitelist.
                    approve or deny it without typing a request id (a mount
                    then asks for its host path and mode, a domain for
                    session or persist)
-                   `a` approves every listed row with the narrowest mode
-                   (mount read-only, domain for this session), `d` denies
-                   every listed row
+                   `a` approves every listed row (asking the mode of each
+                   mount, a domain for this session), `d` denies every
+                   listed row
                    text after a denial is the reason the agent is given:
                    `2d already mounted, see /workspace/x`, `d not today`
   approve ID       grant it and unblock the jail
