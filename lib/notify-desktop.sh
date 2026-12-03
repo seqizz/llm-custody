@@ -1,23 +1,86 @@
 # Default notify hook of the request broker: a desktop notification for every
-# new agent request. Called by `llm-custody serve` as
+# new agent request, taken down again once that request is settled. Called by
+# `llm-custody serve` as
 #   <hook> <event> <id> <attr> <reason> <count> <label>
 # with no shell in between, and never waited on.
 
 event="${1:-}"
+id="${2:-}"
 attr="${3:-}"
 reason="${4:-}"
 count="${5:-}"
 label="${6:-}"
-
-# Only a new request needs the operator. approved/denied are the operator's
-# own actions, and `dropped` means the agent already carried on without it.
-[ "$event" = "request" ] || exit 0
 
 # A host with no session bus (ssh, a headless run) has nobody to notify, and
 # notify-send would spend its D-Bus autolaunch timeout finding that out.
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ ! -S "${XDG_RUNTIME_DIR:-/nonexistent}/bus" ]; then
   exit 0
 fi
+
+# Each event is its own process, so the server's notification id is kept in
+# the broker directory between the request and its decision. The file is
+# named after the request's sequence number, the part of <id> behind the last
+# dot. Without a usable directory or number the notification is still shown
+# and simply expires on its own.
+slot=""
+seq="${id##*.}"
+case "$seq" in
+  "" | *[!0-9]*) ;;
+  *)
+    if [ -d "${LLMCUSTODY_BROKER_DIR:-}" ]; then
+      slot="$LLMCUSTODY_BROKER_DIR/notify.$seq"
+    fi
+    ;;
+esac
+
+close_notification() {
+  gdbus call --session --timeout 2 \
+    --dest org.freedesktop.Notifications \
+    --object-path /org/freedesktop/Notifications \
+    --method org.freedesktop.Notifications.CloseNotification "$1" \
+    >/dev/null 2>&1 || true
+}
+
+# The id the server gave this request's notification, empty when none is
+# recorded (yet).
+recorded_id() {
+  local nid=""
+  if [ -r "$slot" ]; then
+    read -r nid <"$slot" || true
+  fi
+  case "$nid" in
+    "" | *[!0-9]*) nid="" ;;
+  esac
+  printf '%s' "$nid"
+}
+
+# A decision can overtake the hook run that is still showing its request, as
+# the broker waits on neither. Both sides therefore leave their own file
+# first and look for the other's second: the decision writes the marker and
+# then reads the id, the request writes the id and then looks for the marker,
+# so whichever comes last sees the other and closes the notification.
+retract() {
+  local nid
+  [ -n "$slot" ] || return 0
+  : >"$slot.decided" 2>/dev/null || return 0
+  nid=$(recorded_id)
+  if [ -n "$nid" ]; then
+    close_notification "$nid"
+    rm -f "$slot" "$slot.decided"
+  fi
+}
+
+# Only a new request needs the operator. Every other outcome means nobody
+# has to act on it any more: approved/denied are the operator's own actions,
+# and `dropped` means the agent already carried on without it.
+case "$event" in
+  request) ;;
+  approved | denied | dropped)
+    retract
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
 
 # Notification bodies are markup, and attr and reason are written inside the
 # jail: unescaped, a bare `<` or `&` makes a server such as naughty reject or
@@ -49,8 +112,19 @@ esac
 
 # Agent-written text goes in the body only, and after `--`, so it can be
 # read neither as an option nor as the summary line.
-exec notify-send \
+nid=$(notify-send \
   --app-name=llm-custody \
   --urgency=normal \
   --expire-time=30000 \
-  -- "$summary" "$body"
+  --print-id \
+  -- "$summary" "$body") || exit 0
+
+[ -n "$slot" ] || exit 0
+case "$nid" in
+  "" | *[!0-9]*) exit 0 ;;
+esac
+printf '%s\n' "$nid" >"$slot" 2>/dev/null || exit 0
+if [ -e "$slot.decided" ]; then
+  close_notification "$nid"
+  rm -f "$slot" "$slot.decided"
+fi

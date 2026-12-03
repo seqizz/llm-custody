@@ -158,7 +158,10 @@ client's connection open until the operator answers.
   --notify-hook PATH run on every queue change, with <event> <id> <attr>
                      <reason> <count> <label> as separate arguments and no
                      shell involved. Its failure is never the request's
-                     problem. $LLMCUSTODY_NOTIFY_HOOK is the default
+                     problem. $LLMCUSTODY_NOTIFY_HOOK is the default. The
+                     hook's environment carries $LLMCUSTODY_BROKER_DIR, this
+                     broker's runtime directory, as a place for state that
+                     has to survive from one event to the next
   --mount-cmd PATH   the session's mount launcher; an approved mount request
                      runs it as `add --mode M -- PATH`
   --domain-cmd PATH  the session's domain launcher; an approved domain
@@ -520,6 +523,9 @@ fn run_domain(launcher: &Path, persist: bool, name: &str) -> Result<String> {
     })
 }
 
+/// Environment variable naming the broker directory to the notification hook.
+const HOOK_DIR_ENV: &str = "LLMCUSTODY_BROKER_DIR";
+
 /// The notification hook's command line.
 ///
 /// Separate from `run_hook` so the argv can be asserted on without spawning
@@ -625,6 +631,11 @@ impl Broker {
             None => return,
         };
         let mut cmd = hook_command(&hook, event, id, attr, reason, count, &self.label);
+        // Each event is a separate process, so a hook that has to connect a
+        // decision to the request it announced earlier (to take a desktop
+        // notification down again) needs somewhere to keep that link. The
+        // broker directory lives exactly as long as the session does.
+        cmd.env(HOOK_DIR_ENV, &self.dir);
         match cmd.spawn() {
             Ok(mut child) => {
                 std::thread::spawn(move || {
