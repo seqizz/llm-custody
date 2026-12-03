@@ -131,5 +131,19 @@
     network filter is off" means every domain is already reachable here, so
     the cause of the failure is something else. If `custody-request` is
     missing, name the domain in your reply instead.
+
+    ## Sandbox: hidden files
+
+    The operator can hide paths from this sandbox, typically secrets and
+    credentials. A hidden path is either absent, or present as an empty,
+    read-only file or directory. In a tree that is mounted with its real git
+    history, git then reports such a path as modified or deleted although
+    nothing in this session touched it.
+
+    Ignore those entries: they are the mask, not a change. Do not stage,
+    commit, restore or check out such a path, do not try to recreate its
+    content, and do not read it out of git history instead. If the task
+    cannot be done without the content, say so in your reply and let the
+    operator decide.
   '';
 }
