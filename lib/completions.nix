@@ -391,6 +391,11 @@ let
       ];
     }
     {
+      name = "info";
+      desc = "Where the runners, state, toolbox and live sessions are on this host";
+      subs = [ ];
+    }
+    {
       name = "request";
       desc = "Package, mount and domain requests made by the jailed agents";
       subs = [

@@ -15,6 +15,7 @@
 mod broker;
 mod brokerctl;
 mod domain;
+mod info;
 mod json;
 mod launch;
 mod nix;
@@ -44,6 +45,8 @@ Usage: llm-custody [--dir PATH] [--pid PID] [--pause] <command> [ARG...]
   sync ...          fold a live session's isolated trees back to the host
   domain ...        a live session's network whitelist and blocked names
   session list      the live sessions and what each one has outstanding
+  info              where the runners, state, toolbox and live sessions are
+                    on this host
   request ...       the package, mount and domain requests jailed agents
                     wait on
   toolbox ...       the package profile every jail sees on its PATH
@@ -51,7 +54,8 @@ Usage: llm-custody [--dir PATH] [--pid PID] [--pause] <command> [ARG...]
   serve             the per-jail request broker, started by the runner
 
 Options:
-  --dir PATH   toolbox profile to act on (toolbox, lease, request, serve).
+  --dir PATH   toolbox profile to act on (toolbox, lease, request, serve,
+               info).
                Without it: the toolbox of the most recently started session
                ($XDG_RUNTIME_DIR/llm-custody/current.toolbox), else
                $LLMCUSTODY_TOOLBOX_DIR or ~/.config/llm-custody/toolbox
@@ -138,6 +142,7 @@ fn help_for(topic: Option<&str>) -> Result<()> {
         Some("sync") => usage_sync(),
         Some("domain") => domain::usage(),
         Some("session") => usage_session(),
+        Some("info") => info::usage(),
         Some("request") => brokerctl::usage(),
         Some("toolbox") => packages::usage_toolbox(),
         Some("lease") => packages::usage_lease(),
@@ -297,6 +302,7 @@ fn run(g: Global) -> Result<()> {
         "sync" => cmd_sync(&g, &rest),
         "domain" => cmd_domain(&g, &rest),
         "session" => cmd_session(&rest),
+        "info" => cmd_info(&g, &rest),
         "request" => brokerctl::cmd_request(&g, &rest),
         "toolbox" => packages::cmd_toolbox(&g, &rest),
         "lease" => packages::cmd_lease(&g, &rest),
@@ -378,6 +384,17 @@ fn cmd_session(args: &[String]) -> Result<()> {
         "list" => Registry::open().list(),
         other => usage_err(format!("session: unknown command: {other} (try --help)")),
     }
+}
+
+fn cmd_info(g: &Global, args: &[String]) -> Result<()> {
+    if wants_help(args) {
+        info::usage();
+        return Ok(());
+    }
+    if let Some(extra) = args.first() {
+        return usage_err(format!("info takes no arguments, got: {extra}"));
+    }
+    info::run(&g.layout()?)
 }
 
 #[cfg(test)]

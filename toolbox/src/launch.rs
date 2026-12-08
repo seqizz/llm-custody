@@ -107,6 +107,22 @@ fn which(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Every launchable tool with the runner it resolves to, plus the runner dir
+/// when the lookup went through one. A runner whose store path is gone keeps
+/// its symlink path, the same way `resolve` reports it.
+pub fn runners() -> (Option<PathBuf>, Vec<(String, PathBuf)>) {
+    let dir = runner_dir();
+    let found = available(dir.as_deref())
+        .into_iter()
+        .filter_map(|tool| {
+            let link = resolve(dir.as_deref(), &tool).ok()?;
+            let real = fs::canonicalize(&link).unwrap_or(link);
+            Some((tool, real))
+        })
+        .collect();
+    (dir, found)
+}
+
 pub fn usage() {
     print!(
         "\

@@ -77,6 +77,7 @@ llm-custody [--dir TOOLBOX] [--pid PID] [--pause] <command> [ARG...]
   mount ...         attach a host tree to a live session, or detach one
   sync ...          fold a live session's isolated trees back to the host
   session list      the live sessions and what each one has outstanding
+  info              where the runners, state, toolbox and live sessions are
   request ...       the package and mount requests jailed agents wait on
   toolbox ...       the package profile every jail sees on its PATH
   lease ...         how long an added package survives without being used

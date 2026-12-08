@@ -102,6 +102,17 @@ pub struct Session {
     pub blocked: Option<usize>,
 }
 
+/// Where one live session keeps its host-side pieces, read from its state
+/// record alone so that asking never waits on a launcher.
+pub struct Location {
+    pub pid: u32,
+    pub tool: String,
+    pub workspace: String,
+    /// The session's `$RUNDIR`; None when the record names no launcher.
+    pub rundir: Option<PathBuf>,
+    pub broker: PathBuf,
+}
+
 pub struct Registry {
     dir: PathBuf,
 }
@@ -265,6 +276,36 @@ impl Registry {
         }
         out.sort_by_key(|(pid, _)| *pid);
         out
+    }
+
+    pub fn locations(&self) -> Vec<Location> {
+        let mut out = Vec::new();
+        for (pid, path) in self.live_state_files() {
+            let rec = match Record::read(&path) {
+                Some(r) => r,
+                None => continue,
+            };
+            let rundir = ["mount", "sync", "domain"].iter().find_map(|k| rundir_of(rec.get(k)));
+            let broker = match rec.get("broker") {
+                "" => self.dir.join("brokers").join(pid.to_string()),
+                b => PathBuf::from(b),
+            };
+            out.push(Location {
+                pid,
+                tool: rec.get("tool").to_string(),
+                workspace: rec.get("workspace").to_string(),
+                rundir,
+                broker,
+            });
+        }
+        out
+    }
+
+    /// The pid behind `current.mount`, i.e. the session a command without
+    /// `--pid` acts on. Every session registers a mount launcher, so that
+    /// link is the one that always exists.
+    pub fn current_pid(&self) -> Option<String> {
+        self.owner_of("mount", &self.dir.join("current.mount"))
     }
 
     pub fn sessions(&self) -> Vec<Session> {

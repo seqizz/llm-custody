@@ -27,6 +27,8 @@ pub const DEFAULT_LEASE_DAYS: u64 = 30;
 
 pub struct Layout {
     pub dir: PathBuf,
+    /// Which rule of `resolve` picked `dir`, in words an operator can act on.
+    pub dir_source: &'static str,
     /// `$XDG_RUNTIME_DIR/llm-custody`, shared with the jail runner: it
     /// registers `<pid>.toolbox` and `current.toolbox` there, and the brokers
     /// live under it too.
@@ -57,14 +59,28 @@ pub fn runtime_dir() -> PathBuf {
     base.join("llm-custody")
 }
 
-fn default_toolbox_dir() -> PathBuf {
-    if let Some(p) = env_path("LLMCUSTODY_TOOLBOX_DIR") {
-        return p;
-    }
+fn config_dir() -> PathBuf {
     let config = env_path("XDG_CONFIG_HOME")
         .or_else(|| env_path("HOME").map(|h| h.join(".config")))
         .unwrap_or_else(|| PathBuf::from(".config"));
-    config.join("llm-custody").join("toolbox")
+    config.join("llm-custody")
+}
+
+/// The runner's state root when it is started without `--state-dir`: the
+/// per-tool state profiles and the persistent `domains` file live under it.
+/// Returns the directory and what named it.
+pub fn state_root() -> (PathBuf, &'static str) {
+    match env_path("LLMCUSTODY_STATE_DIR") {
+        Some(p) => (p, "$LLMCUSTODY_STATE_DIR"),
+        None => (config_dir(), "default"),
+    }
+}
+
+fn default_toolbox_dir() -> (PathBuf, &'static str) {
+    match env_path("LLMCUSTODY_TOOLBOX_DIR") {
+        Some(p) => (p, "$LLMCUSTODY_TOOLBOX_DIR"),
+        None => (config_dir().join("toolbox"), "default"),
+    }
 }
 
 impl Layout {
@@ -75,12 +91,12 @@ impl Layout {
     /// running.
     pub fn resolve(explicit: Option<PathBuf>) -> Result<Layout> {
         let runtime = runtime_dir();
-        let dir = match explicit {
-            Some(d) => d,
+        let (dir, dir_source) = match explicit {
+            Some(d) => (d, "--dir"),
             None => {
                 let link = runtime.join("current.toolbox");
                 match fs::canonicalize(&link) {
-                    Ok(p) => p,
+                    Ok(p) => (p, "most recently started session"),
                     Err(_) => default_toolbox_dir(),
                 }
             }
@@ -93,7 +109,7 @@ impl Layout {
             Ok(v) if !v.is_empty() => util::parse_duration(&v, 'd')?,
             _ => Duration::from_secs(DEFAULT_LEASE_DAYS * 86400),
         };
-        Ok(Layout { dir, runtime, flake, lease_period, broker_filter: None })
+        Ok(Layout { dir, dir_source, runtime, flake, lease_period, broker_filter: None })
     }
 
     /// Restrict every broker lookup to one session. Separate from `resolve`

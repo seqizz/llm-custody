@@ -89,6 +89,7 @@ package:
 ```bash
 nix run . -- launch pi            # same as .#pi
 nix run . -- session list         # what is running
+nix run . -- info                 # where state, toolbox and run dirs live
 nix run . -- toolbox add ripgrep  # put a package on every jail's PATH
 nix run . -- request answer       # answer what an agent asked for
 nix run . -- mount add /srv/data  # attach a host tree to a live session
