@@ -22,6 +22,9 @@ pkgs.writeShellApplication {
     # baseline list and compared against the host with cmp.
     pkgs.findutils
     pkgs.diffutils
+    # flock serializes the syncs of one tree: exit trap, mid-session sync
+    # and mount removal share a tracking dir.
+    pkgs.util-linux
   ];
   text =
     builtins.readFile ./log.sh + builtins.readFile ./jail-tree.sh + builtins.readFile ./sync-back.sh;

@@ -76,7 +76,8 @@ while [ $# -gt 0 ]; do
     printf '  --prompt       review each changed tree and confirm (default)\n'
     printf '  --auto         sync copies without asking; overlays are never\n'
     printf '                 synced unattended (they exist to be reviewed first);\n'
-    printf '                 a path also changed on the host keeps the host\n'
+    printf '                 a path also changed on the host is merged when the two\n'
+    printf '                 edits combine cleanly; otherwise it keeps the host\n'
     printf '                 version, the agent one lands beside it as PATH.llm-custody\n'
     printf '  --live         the session is still running: the copy prompt also\n'
     printf '                 offers x (discard the jail changes) and r (reset the\n'
@@ -204,28 +205,177 @@ tree_blob() {
 # file moved away from the last sync point and does not already match the
 # agent's version (both sides making the same change is no conflict). The
 # baseline is the tracking repo's HEAD, which holds what the host had for
-# that path when it was copied in or last synced.
+# that path when it was copied in or last synced. $5 is the host side's
+# blob id as tree_blob gives it; the caller keeps it too, to notice a host
+# edit made while a prompt was open.
 host_conflict() {
-  local copy="$1" track="$2" host="$3" path="$4" base cur
+  local copy="$1" track="$2" host="$3" path="$4" cur="$5" base
   base=$(GIT_DIR="$track" git rev-parse -q --verify "HEAD:$path" 2>/dev/null || true)
-  cur=$(tree_blob "$copy" "$track" "$path" "$host/$path")
   [ "$base" != "$cur" ] || return 1
   [ "$cur" != "$(tree_blob "$copy" "$track" "$path" "$copy/$path")" ]
 }
 
+# True when the directory holding tree path $2 really lies inside the copy
+# whose resolved root is $1. The copy is agent-writable: a directory swapped
+# for a symlink would otherwise send a read or a write made here, on the
+# host, to wherever the link points.
+copy_parent_ok() {
+  local root="$1" path="$2" want="$1" parent
+  [ -n "$root" ] || return 1
+  case "$path" in */*) want="$root/${path%/*}" ;; esac
+  parent=$(realpath -e -- "$want" 2>/dev/null || true)
+  [ "$parent" = "$want" ]
+}
+
+# Puts file or symlink $1 at $2 by writing a temporary name and renaming it
+# over the target: a reader of $2 sees the old content or the new, never a
+# partial file, and a symlink at $2 is replaced rather than written through.
+# The temporary name is $3 when given (same filesystem as $2), else a name
+# beside the target.
+put_file() {
+  local src="$1" dst="$2" tmp="${3:-$2.llm-custody-tmp.$$}"
+  mkdir -p -- "$(dirname -- "$dst")" 2>/dev/null || true
+  rm -f -- "$tmp" 2>/dev/null || true
+  if cp -a --reflink=auto -- "$src" "$tmp" 2>/dev/null && mv -fT -- "$tmp" "$dst" 2>/dev/null; then
+    return 0
+  fi
+  rm -f -- "$tmp" 2>/dev/null || true
+  return 1
+}
+
+# True when a --mask glob of the session covers tree path $2 of host tree
+# $1. The matches of a tree are collected once and reused for its other
+# paths (MASKED_FOR names the tree they belong to).
+host_masked() {
+  local host="$1" path="$2" hit
+  [ "${#MASK_PATTERNS[@]}" -gt 0 ] || return 1
+  if [ "$MASKED_FOR" != "$host" ]; then
+    jail_mask_collect "$host"
+    MASKED_FOR="$host"
+  fi
+  for hit in "${MASK_HIT_PATH[@]+"${MASK_HIT_PATH[@]}"}"; do
+    hit="${hit%/}"
+    case "$path" in
+    "$hit" | "$hit"/*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# Three-way merge of one conflicting path into the file $MERGED: the host
+# file and the agent's file, against the version of the last sync point.
+# Returns 0 for a clean merge, 1 when hunks overlap (MERGED then carries
+# conflict markers, MERGE_HUNKS their number) and 2 when the path cannot be
+# merged at all, with the reason in MERGE_WHY.
+merge_path() {
+  local copy="$1" track="$2" host="$3" path="$4" root="$5" base rc=0
+  MERGE_HUNKS=0
+  MERGE_WHY=""
+  if [ -z "$MERGED" ]; then
+    MERGE_WHY="no temporary directory to merge in"
+    return 2
+  fi
+  if ! GIT_DIR="$track" git rev-parse -q --verify "HEAD:$path" >/dev/null 2>&1; then
+    MERGE_WHY="both sides added it, there is no common version"
+    return 2
+  fi
+  if ! copy_parent_ok "$root" "$path"; then
+    MERGE_WHY="it is reached through a symlink in the jail copy"
+    return 2
+  fi
+  if [ -L "$host/$path" ] || [ ! -f "$host/$path" ] || [ -L "$copy/$path" ] || [ ! -f "$copy/$path" ]; then
+    MERGE_WHY="one side deleted it or it is not a regular file"
+    return 2
+  fi
+  base="$MERGED.base"
+  rm -f -- "$MERGED" "$base"
+  # --filters gives the baseline in working-tree form (line endings and
+  # other .gitattributes conversions applied), the form the two files on
+  # disk are in.
+  if ! GIT_DIR="$track" GIT_WORK_TREE="$copy" git cat-file --filters "HEAD:$path" >"$base" 2>/dev/null; then
+    rm -f -- "$base"
+    MERGE_WHY="the last synced version could not be read"
+    return 2
+  fi
+  GIT_DIR="$track" git merge-file -p -L host -L "last sync" -L agent \
+    "$host/$path" "$base" "$copy/$path" >"$MERGED" 2>/dev/null || rc=$?
+  rm -f -- "$base"
+  [ "$rc" -ne 0 ] || return 0
+  # merge-file reports the number of overlapping hunks, capped at 127, and
+  # an error (binary content among them) as a status above that.
+  if [ "$rc" -gt 127 ]; then
+    MERGE_WHY="binary content, or a file that could not be read"
+    return 2
+  fi
+  MERGE_HUNKS="$rc"
+  return 1
+}
+
+# Writes $1 (the host file, or a merge result) over the jail copy of tree
+# path $4, so the session goes on from what the host tree holds. A missing
+# $1 removes the path from the copy. Returns 1, after a warning, when the
+# copy is left as it was.
+copy_take() {
+  local src="$1" copy="$2" host="$3" path="$4" root="$5" label="$6" dst="$2/$4"
+  if host_masked "$host" "$path"; then
+    warn "$label: $path matches a --mask glob, the jail copy keeps its own version"
+    return 1
+  fi
+  if ! copy_parent_ok "$root" "$path"; then
+    warn "$label: the directory of $path is gone or a symlink in the jail copy, the copy keeps its own version"
+    return 1
+  fi
+  if [ -d "$dst" ] && [ ! -L "$dst" ]; then
+    warn "$label: $path is a directory in the jail copy, left as it is"
+    return 1
+  fi
+  if [ ! -e "$src" ] && [ ! -L "$src" ]; then
+    rm -f -- "$dst" 2>/dev/null || true
+    return 0
+  fi
+  if [ -d "$src" ] && [ ! -L "$src" ]; then
+    warn "$label: $path is a directory on the host, the jail copy keeps its own version"
+    return 1
+  fi
+  # Staged beside the copy, a place the sandbox does not see: a temporary
+  # name inside the copy could be a symlink the agent put there.
+  if ! put_file "$src" "$dst" "${copy%/}.put"; then
+    warn "$label: could not update $path in the jail copy"
+    return 1
+  fi
+}
+
 # Asks how to settle one conflicting path and leaves the answer in
-# RESOLUTION (agent|keep). Called directly, never in $(...), so an uppercase
-# answer can set CONFLICT_ALL and settle every later conflict in the same
-# tree without asking again. An empty answer keeps the host version, the
-# choice that loses nothing on the host side.
+# RESOLUTION (agent|keep|merge|later). Called directly, never in $(...), so
+# an uppercase answer can set CONFLICT_ALL and settle every later conflict
+# in the same tree without asking again. An "all remaining" merge still
+# stops at a path whose edits overlap, since writing conflict markers into
+# a file is a decision per file.
+#
+# The empty answer is the one that loses nothing. At exit that is keeping
+# the host file. In a live session keeping it also replaces the agent's
+# version in the jail copy, so there the empty answer leaves both sides as
+# they are and the conflict comes up again at the next sync.
 resolve_conflict() {
-  local copy="$1" host="$2" path="$3" ans old new
-  if [ -n "$CONFLICT_ALL" ]; then
+  local copy="$1" track="$2" host="$3" path="$4" root="$5" ans old new rc all
+  local opts="[m]erge / [a]gent / [k]eep on-disk / [d]iff, uppercase = all remaining [k] "
+  if [ "$LIVE" = "1" ]; then
+    opts="[m]erge / [a]gent / [k]eep on-disk, also in the jail / [d]iff / [s]kip for now, uppercase = all remaining [s] "
+  fi
+  if [ "$CONFLICT_ALL" = "merge" ]; then
+    rc=0
+    merge_path "$copy" "$track" "$host" "$path" "$root" || rc=$?
+    if [ "$rc" = "0" ]; then
+      RESOLUTION=merge
+      return 0
+    fi
+    printf 'llm-custody: %s does not merge cleanly\n' "$path" >&2
+  elif [ -n "$CONFLICT_ALL" ]; then
     RESOLUTION="$CONFLICT_ALL"
     return 0
   fi
   while true; do
-    ans=$(read_answer "llm-custody: $path changed on both sides: [a]gent / [k]eep on-disk / [d]iff, A/K = all remaining [k] ")
+    ans=$(read_answer "llm-custody: $path changed on both sides: $opts")
     case "$ans" in
     a)
       RESOLUTION=agent
@@ -236,10 +386,45 @@ resolve_conflict() {
       CONFLICT_ALL=agent
       return 0
       ;;
+    k)
+      RESOLUTION=keep
+      return 0
+      ;;
     K)
       RESOLUTION=keep
       CONFLICT_ALL=keep
       return 0
+      ;;
+    m | M)
+      all=""
+      [ "$ans" = "M" ] && all=merge
+      rc=0
+      merge_path "$copy" "$track" "$host" "$path" "$root" || rc=$?
+      case "$rc" in
+      0)
+        RESOLUTION=merge
+        [ -z "$all" ] || CONFLICT_ALL="$all"
+        return 0
+        ;;
+      1)
+        while true; do
+          ans=$(read_answer "llm-custody: $path: $MERGE_HUNKS hunk(s) overlap: [w]rite it with conflict markers / [v]iew, anything else goes back ")
+          case "$ans" in
+          v | V) page <"$MERGED" ;;
+          *) break ;;
+          esac
+        done
+        case "$ans" in
+        w | W)
+          RESOLUTION=merge
+          [ -z "$all" ] || CONFLICT_ALL="$all"
+          return 0
+          ;;
+        esac
+        ;;
+      *) printf 'llm-custody: cannot merge %s: %s\n' "$path" "$MERGE_WHY" >&2 ;;
+      esac
+      continue
       ;;
     d | D)
       # /dev/null stands in for a missing side, so a deletion on either
@@ -251,8 +436,21 @@ resolve_conflict() {
       git --no-pager diff --no-index -- "$old" "$new" 2>/dev/null | page || true
       continue
       ;;
+    S)
+      if [ "$LIVE" = "1" ]; then
+        RESOLUTION=later
+        CONFLICT_ALL=later
+      else
+        RESOLUTION=keep
+      fi
+      return 0
+      ;;
     *)
-      RESOLUTION=keep
+      if [ "$LIVE" = "1" ]; then
+        RESOLUTION=later
+      else
+        RESOLUTION=keep
+      fi
       return 0
       ;;
     esac
@@ -307,7 +505,7 @@ reinit_jail_repo() {
 # deletion in the jail never reaches the host.
 ignored_scan() {
   local copy="$1" track="$2" host="$3" label="$4" dir="$2/llm-custody"
-  local root path src dst want parent
+  local root path src dst
   IGNORED_MODS=()
   [ -s "$dir/ignored.list" ] && [ -f "$dir/stamp" ] || return 0
   root=$(realpath -e -- "$copy" 2>/dev/null) || return 0
@@ -317,10 +515,7 @@ ignored_scan() {
     dst="$host/$path"
     # The copy is agent-writable: a directory swapped for a symlink would
     # make the read below follow it to any file on the host.
-    want="$root"
-    case "$path" in */*) want="$root/${path%/*}" ;; esac
-    parent=$(realpath -e -- "$(dirname -- "$src")" 2>/dev/null || true)
-    if [ "$parent" != "$want" ]; then
+    if ! copy_parent_ok "$root" "$path"; then
       warn "$label: $path is reached through a symlink in the jail copy, not synced"
       continue
     fi
@@ -457,15 +652,21 @@ reset_copy() {
 #
 # The copy is a snapshot, so the host tree can move underneath it. A path
 # the agent changed whose host side also moved since the last sync point is
-# a conflict: with a tty the operator picks per path, without one the host
-# file stays and the agent's version is written next to it as
+# a conflict: with a tty the operator picks per path (merge, one side, or
+# later). Without one, two edits that combine cleanly are merged; otherwise
+# the host file stays and the agent's version is written next to it as
 # <path>.llm-custody, since the copy is deleted right after an unattended
 # sync and would otherwise take that version with it.
+#
+# In a live session a kept host file and a merge result are also written
+# into the jail copy, so the agent goes on from what the host tree holds
+# instead of a version the operator turned down.
 sync_tracked() {
   local copy="$1" track="$2" host="$3" label="$4"
-  local changes count applied=0 skipped=0 kept=0 code path ans entry what="unsynced"
-  local -a entries=() conflict_paths=() sidecars=() nested=()
-  local -A conflict=()
+  local changes count applied=0 skipped=0 kept=0 merged=0 late=0 code path ans entry what="unsynced"
+  local root cur rc mode tmpdir
+  local -a entries=() conflict_paths=() sidecars=() nested=() deferred=()
+  local -A conflict=() host_blob=()
   # --ignore-submodules=all on every status/diff against the tracking dir:
   # a nested repo the agent creates in the copy is tracked as a gitlink, and
   # checking a gitlink for local changes runs git inside that repo with its
@@ -498,7 +699,9 @@ sync_tracked() {
     path="${entry:3}"
     [ -n "$path" ] || continue
     path_excluded "$path" && continue
-    if host_conflict "$copy" "$track" "$host" "$path"; then
+    cur=$(tree_blob "$copy" "$track" "$path" "$host/$path")
+    host_blob["$path"]="$cur"
+    if host_conflict "$copy" "$track" "$host" "$path" "$cur"; then
       conflict["$path"]=1
       conflict_paths+=("$path")
     fi
@@ -562,6 +765,13 @@ sync_tracked() {
   # -z keeps paths literal (no quoting/escaping of odd names); the status
   # code is the first two chars, the path starts at offset 3.
   CONFLICT_ALL=""
+  MASKED_FOR=""
+  # A private directory, so the merge result can be replaced by name and
+  # carry the host file's mode.
+  MERGED=""
+  tmpdir=$(mktemp -d 2>/dev/null || true)
+  [ -z "$tmpdir" ] || MERGED="$tmpdir/merged"
+  root=$(realpath -e -- "$copy" 2>/dev/null || true)
   for entry in "${entries[@]+"${entries[@]}"}"; do
     code="${entry:0:2}"
     path="${entry:3}"
@@ -570,15 +780,52 @@ sync_tracked() {
       skipped=$((skipped + 1))
       continue
     fi
+    if [ -z "${conflict[$path]+x}" ]; then
+      # The review above can stay open for minutes. A host file edited in
+      # that time no longer is the one the conflict check looked at, so it
+      # is checked again right before it would be replaced.
+      cur=$(tree_blob "$copy" "$track" "$path" "$host/$path")
+      if [ "$cur" != "${host_blob[$path]-}" ] && host_conflict "$copy" "$track" "$host" "$path" "$cur"; then
+        conflict["$path"]=1
+        late=$((late + 1))
+      fi
+    fi
     if [ -n "${conflict[$path]+x}" ]; then
       if [ "$MODE" = "prompt" ]; then
-        resolve_conflict "$copy" "$host" "$path"
+        resolve_conflict "$copy" "$track" "$host" "$path" "$root"
       else
-        RESOLUTION=sidecar
+        rc=0
+        merge_path "$copy" "$track" "$host" "$path" "$root" || rc=$?
+        if [ "$rc" = "0" ]; then
+          RESOLUTION=merge
+        else
+          RESOLUTION=sidecar
+        fi
       fi
       case "$RESOLUTION" in
+      later)
+        deferred+=("$path")
+        continue
+        ;;
       keep)
+        if [ "$LIVE" = "1" ]; then
+          copy_take "$host/$path" "$copy" "$host" "$path" "$root" "$label" || true
+        fi
         kept=$((kept + 1))
+        continue
+        ;;
+      merge)
+        mode=$(stat -c '%a' -- "$host/$path" 2>/dev/null || true)
+        [ -z "$mode" ] || chmod -- "$mode" "$MERGED" 2>/dev/null || true
+        if put_file "$MERGED" "$host/$path"; then
+          merged=$((merged + 1))
+          if [ "$LIVE" = "1" ]; then
+            copy_take "$MERGED" "$copy" "$host" "$path" "$root" "$label" || true
+          fi
+        else
+          warn "$label: could not write the merge of $path to the host tree"
+          deferred+=("$path")
+        fi
         continue
         ;;
       sidecar)
@@ -608,12 +855,16 @@ sync_tracked() {
         nested+=("$copy/$path")
         continue
       fi
-      mkdir -p -- "$(dirname -- "$host/$path")" 2>/dev/null || true
-      cp -a --reflink=auto -- "$copy/$path" "$host/$path" 2>/dev/null || true
+      if ! put_file "$copy/$path" "$host/$path"; then
+        warn "$label: could not write $path to the host tree"
+        deferred+=("$path")
+        continue
+      fi
       ;;
     esac
     applied=$((applied + 1))
   done
+  [ -z "$tmpdir" ] || rm -rf -- "$tmpdir"
   # Advance the baseline so a following sync (mid-session syncs are meant to
   # be repeatable) only reports what changed since this one, instead of
   # re-copying everything already synced. Kept conflicts advance with it:
@@ -621,10 +872,27 @@ sync_tracked() {
   # from the new baseline, so a later agent edit to that path conflicts
   # again instead of overwriting the kept file.
   GIT_DIR="$track" GIT_WORK_TREE="$copy" git "${GIT_IDENT[@]}" add -A >/dev/null 2>&1 || true
+  # Paths left for a later sync, and paths whose write failed, stay out of
+  # the sync point, which is what makes the next sync report them again.
+  # Literal pathspecs: a file name may start with ':' or hold glob
+  # characters.
+  if [ "${#deferred[@]}" -gt 0 ]; then
+    GIT_LITERAL_PATHSPECS=1 GIT_DIR="$track" GIT_WORK_TREE="$copy" git reset -q -- "${deferred[@]}" >/dev/null 2>&1 || true
+  fi
   GIT_DIR="$track" GIT_WORK_TREE="$copy" git "${GIT_IDENT[@]}" commit -q -m "llm-custody sync point" --allow-empty >/dev/null 2>&1 || true
   printf 'llm-custody: synced %s path(s) back to %s (review with git status/diff)\n' "$applied" "$host" >&2
   if [ "$skipped" -gt 0 ]; then
     printf '          %s path(s) held back by --sync-exclude.\n' "$skipped" >&2
+  fi
+  if [ "$late" -gt 0 ]; then
+    printf '          %s path(s) changed on the host while this review was open, handled as conflicts.\n' "$late" >&2
+  fi
+  if [ "$merged" -gt 0 ]; then
+    printf '          %s conflicting path(s) merged with the host version.\n' "$merged" >&2
+  fi
+  if [ "${#deferred[@]}" -gt 0 ]; then
+    printf '          %s path(s) not synced, the next sync offers them again:\n' "${#deferred[@]}" >&2
+    printf '            %s\n' "${deferred[@]}" | head -n 20 >&2 || true
   fi
   if [ "$kept" -gt 0 ]; then
     printf '          %s conflicting path(s) kept their host version.\n' "$kept" >&2
@@ -788,11 +1056,27 @@ sync_ignored() {
 # The scan runs before either prompt because a reset answered at the first
 # one has to know what it would throw away; a reset empties IGNORED_MODS, so
 # the second part has nothing left to ask about.
+#
+# One sync per tree at a time. The exit trap, a mid-session sync and a mount
+# removal can all reach the same tree, and two of them interleaving would
+# stage into one tracking index and write the same host paths twice. The
+# lock lives in the tracking dir, which the sandbox never sees.
 sync_copy() {
-  local copy="$1" track="$2" host="$3" label="$4"
+  local copy="$1" track="$2" host="$3" label="$4" lockfd=""
+  if { exec {lockfd}>"$track/llm-custody-sync.lock"; } 2>/dev/null; then
+    if ! flock -n "$lockfd" 2>/dev/null; then
+      printf 'llm-custody: another sync of %s is open, waiting for it to finish\n' "$label" >&2
+      flock "$lockfd" 2>/dev/null || true
+    fi
+  else
+    lockfd=""
+  fi
   ignored_scan "$copy" "$track" "$host" "$label"
   sync_tracked "$copy" "$track" "$host" "$label"
   sync_ignored "$copy" "$track" "$host" "$label"
+  if [ -n "$lockfd" ]; then
+    exec {lockfd}>&-
+  fi
 }
 
 # Mode overlay: fold the overlay upper layer into the real tree.
