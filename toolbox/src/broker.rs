@@ -526,6 +526,11 @@ fn run_domain(launcher: &Path, persist: bool, name: &str) -> Result<String> {
 /// Environment variable naming the broker directory to the notification hook.
 const HOOK_DIR_ENV: &str = "LLMCUSTODY_BROKER_DIR";
 
+/// Environment variable telling the notification hook whether this session's
+/// terminal takes user variables: `1` or `0`, the runner's decision as passed
+/// in `--uservar`, so the hook agrees with every other emitter.
+const HOOK_USERVAR_ENV: &str = "LLMCUSTODY_USERVAR";
+
 /// The notification hook's command line.
 ///
 /// Separate from `run_hook` so the argv can be asserted on without spawning
@@ -636,6 +641,7 @@ impl Broker {
         // notification down again) needs somewhere to keep that link. The
         // broker directory lives exactly as long as the session does.
         cmd.env(HOOK_DIR_ENV, &self.dir);
+        cmd.env(HOOK_USERVAR_ENV, if self.uservar { "1" } else { "0" });
         match cmd.spawn() {
             Ok(mut child) => {
                 std::thread::spawn(move || {

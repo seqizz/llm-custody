@@ -1824,6 +1824,12 @@ pkgs.writeShellApplication {
         declare -p HOLDER_PID MASK_PATTERNS SYNC_EXCLUDES SYNC_MANIFEST
         declare -p DOCK_GUESTS DOCK_SRCS WORKSPACE_GUEST VERBOSITY
       } > "$RUNDIR/mount.env"
+      # The mask globs again, one per line, for consumers that cannot source
+      # bash: the terminal's mount picker names them next to the mode choice.
+      : > "$RUNDIR/mask-patterns"
+      for glob in "''${MASK_PATTERNS[@]+"''${MASK_PATTERNS[@]}"}"; do
+        printf '%s\n' "$glob" >> "$RUNDIR/mask-patterns"
+      done
       # The launcher a second terminal (or the broker) runs: the controller
       # with this session's runtime dir baked in. %q because $RUNDIR inherits
       # --tmpdir, which may well contain a space or a quote.
