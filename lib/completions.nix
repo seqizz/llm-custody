@@ -43,7 +43,10 @@ let
     }
   ];
 
-  # arg: none | string | dir | file | choice (choice carries `values`)
+  # arg: none | string | dir | file | choice | optional (choice carries
+  # `values`). An optional value may be left out, so the word after such a
+  # flag completes as a flag again once it starts with a dash.
+  # `repeat = true` marks a flag that may be given more than once.
   flags = [
     {
       flag = "--profile";
@@ -72,12 +75,14 @@ let
     }
     {
       flag = "--mount";
+      repeat = true;
       arg = "file";
       desc = "Extra mount as a synced copy, same as --mount-limited";
     }
   ]
   ++ map (m: {
     flag = "--mount-${m.mode}";
+    repeat = true;
     arg = "file";
     desc = "Extra mount, ${m.desc}, HOSTPATH or HOSTPATH-GUESTPATH";
   }) treeModes
@@ -89,16 +94,19 @@ let
   ++ [
     {
       flag = "--allow-domain";
+      repeat = true;
       arg = "string";
       desc = "Add one domain to the network whitelist";
     }
     {
       flag = "--mcp-profile";
+      repeat = true;
       arg = "string";
       desc = "Serve one mcpctl profile to the tool, repeatable";
     }
     {
       flag = "--env";
+      repeat = true;
       arg = "string";
       desc = "Set KEY=VAL inside the sandbox";
     }
@@ -109,11 +117,13 @@ let
     }
     {
       flag = "--mask";
+      repeat = true;
       arg = "string";
       desc = "Hide paths matching GLOB in every mounted tree";
     }
     {
       flag = "--sync-exclude";
+      repeat = true;
       arg = "string";
       desc = "Never sync paths matching GLOB back to the host";
     }
@@ -174,7 +184,7 @@ let
     }
     {
       flag = "--resume";
-      arg = "string";
+      arg = "optional";
       desc = "Session picker, or a session id to resume";
     }
     {
@@ -204,6 +214,7 @@ let
     }
     {
       flag = "--verbose";
+      repeat = true;
       arg = "none";
       desc = "Extra detail, twice adds the raw bwrap arguments to --dry-run";
     }
@@ -562,12 +573,16 @@ let
     map (f: compgenArm f.flag "-W \"${lib.concatStringsSep " " f.values}\"") (ofKind "choice")
     ++ lib.optional (nonEmpty "dir") (compgenArm (alt "dir") "-d")
     ++ lib.optional (nonEmpty "file") (compgenArm (alt "file") "-f")
-    ++ lib.optional (nonEmpty "string") "${alt "string"}) return ;;";
+    ++ lib.optional (nonEmpty "string") "${alt "string"}) return ;;"
+    ++ lib.optional (nonEmpty "optional") "${alt "optional"}) [[ \"$cur\" == -* ]] || return ;;";
 
   zshSpec =
     f:
     let
-      head = "'${f.flag}[${f.desc}]";
+      # zsh stops offering a flag that is already on the line unless its
+      # spec carries a leading `*`.
+      star = lib.optionalString (f.repeat or false) "*";
+      head = "'${star}${f.flag}[${f.desc}]";
     in
     if f.arg == "none" then
       "${head}'"
@@ -577,6 +592,8 @@ let
       "${head}:path:_files'"
     else if f.arg == "choice" then
       "${head}:mode:(${lib.concatStringsSep " " f.values})'"
+    else if f.arg == "optional" then
+      "${head}::value:'"
     else
       "${head}:value:'";
 
@@ -589,7 +606,7 @@ let
       gate = lib.optionalString (cond != null) " -n '${cond}'";
       base = "complete -c ${bin}${gate} -l ${lib.removePrefix "--" f.flag} -d '${f.desc}'";
     in
-    if f.arg == "none" then
+    if f.arg == "none" || f.arg == "optional" then
       base
     else if f.arg == "choice" then
       "${base} -x -a '${lib.concatStringsSep " " f.values}'"
