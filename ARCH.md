@@ -149,6 +149,7 @@ llm-custody launch <tool> [options] [-- tool-args...]
 | `-r`, `--resume [ID]` | Open the tool's session picker, or target a specific session id directly | - |
 | `--dangerous` | Pass the tool's own skip-all-permission-prompts flag (claude: `--dangerously-skip-permissions`; errors out for a tool that has none) | off |
 | `--rw-skills` | Mount skills read-write instead of read-only (only for deliberate in-jail skill maintenance - an agent can edit files the host reads) | read-only |
+| `--allow-host-exec` | Let the agent ask for single commands to be run on the host (`custody-request --exec`), each one approved by the operator. Without it such a request fails at once | off |
 | `--mask GLOB` | Hide files/dirs matching GLOB in the workspace **and in every extra mount** (deleted from a jail copy; shadowed by an empty read-only file/dir where the real tree is bound, i.e. modes `ro`, `overlay` and `full`; repeatable) | - |
 | `--max-mem SIZE` | Memory limit for the jail (`512M`, `8G`; suffix K/M/G/T), swap disabled for it too (see [Resource limits](#resource-limits)) | no limit |
 | `--max-cpu PCT` | CPU quota in percent of one core, `200` = two cores | no limit |
@@ -279,8 +280,8 @@ request shows up on the host:
 
 ```console
 $ llm-custody request list
-ID      PACKAGE     AGE  JAIL               REASON
-41207.1 shellcheck  2m   pi /workspace/foo  Validate scripts
+ID      REQUEST               AGE  JAIL               REASON
+41207.1 [package] shellcheck  2m   pi /workspace/foo  Validate scripts
 $ llm-custody request approve 41207.1
 ```
 
@@ -292,8 +293,8 @@ custody-request --mount /srv/datasets/2024 --reason "The task reads the raw expo
 
 ```console
 $ llm-custody request list
-ID      REQUEST                    AGE  JAIL               REASON
-41207.2 mount /srv/datasets/2024   1m   pi /workspace/foo  The task reads the raw exports
+ID      REQUEST                      AGE  JAIL               REASON
+41207.2 [mount] /srv/datasets/2024   1m   pi /workspace/foo  The task reads the raw exports
 $ llm-custody request approve 41207.2 --mode ro
 ```
 
@@ -318,8 +319,8 @@ custody-request --mount igbackup --reason "Need the igbackup checkout to read it
 
 ```console
 $ llm-custody request list
-ID      REQUEST                         AGE  JAIL               REASON
-41207.3 mount igbackup (no path given)  1m   pi /workspace/foo  Need the igbackup checkout ...
+ID      REQUEST                           AGE  JAIL               REASON
+41207.3 [mount] igbackup (no path given)  1m   pi /workspace/foo  Need the igbackup checkout ...
 $ llm-custody request approve 41207.3 --path /devel/ig/igbackup
 ```
 
@@ -329,6 +330,54 @@ socket, so nothing inside a jail can redirect a mount. The client's reply
 carries the host path that was mounted (`host`) next to where it landed
 (`guest`), and the agent is told when the two it asked for and got differ.
 The mount is named after the path that was mounted, not the one asked for.
+
+A fourth kind grants nothing lasting: one command, run once on the host.
+
+```bash
+custody-request --reason "Need the unit state to see why the mount fails" --exec systemctl status srv-data.mount
+```
+
+```console
+$ llm-custody request list
+ID      REQUEST                                 AGE  JAIL               REASON
+41207.4 [exec] systemctl status srv-data.mount  1m   pi /workspace/foo  Need the unit state ...
+$ llm-custody request approve 41207.4
+llm-custody: systemctl status srv-data.mount: exit status 3; 412 bytes of stdout and 0 of stderr went to the jail
+```
+
+This kind is off by default. The runner passes `serve --allow-exec` only
+for a launch with `--allow-host-exec` (shown in red on the session card as
+`host-exec`); in any other session the broker answers an exec request at
+once with an error, client exit 1, and nothing is queued, announced or
+shown to the operator. An approval is one keystroke, so a session that was
+never meant to reach the host has no such request to mistype it on.
+
+Everything after `--exec` is the command. It travels as an argument vector
+(`argv` on the wire) and the broker executes it without a shell, from the
+directory the jail was launched in, with the broker's environment, stdin on
+`/dev/null` and in a process group of its own. What the operator reads is
+`proto::quote_argv` of that vector, derived by the broker and never sent by
+the client: a line a POSIX shell would split back into the same arguments,
+so `echo 'a; rm -rf x'` cannot read as two commands. A pipeline has to be
+asked for as `sh -c '...'` and is shown as that. Control characters (a
+newline included), zero-width and direction-changing characters are refused,
+because the command is reviewed in a terminal, and the shown form is limited
+to 2048 bytes and 64 arguments.
+
+`request answer` prints the command and its working directory on lines of
+their own and runs it only on `y`; `a` asks the same question for each exec
+row before the first approval. `request approve ID` runs it with no further
+question.
+
+The output is collected, 1 MiB per stream with the rest counted and dropped,
+and sent to the client after the command has ended: `output` messages of at
+most 1024 bytes (`stream`, `data`), all of stdout and then all of stderr,
+then the usual `ok` with `exit` and `result`. The client writes them to its
+own stdout and stderr and exits 0 for a command that exited 0, **5** for one
+that did not (3 and 4 are taken). A command that could not be started is an
+error for both sides. `serve --exec-timeout` (default 10m) kills the whole
+process group; output is still collected for two seconds after the command
+ends, so something it left in the background cannot hold the answer.
 
 Approval of a package goes through the same `add` the host CLI uses, so the
 package is installed, leased, and on the PATH by the time the client unblocks. It
@@ -342,7 +391,7 @@ $XDG_RUNTIME_DIR/llm-custody/brokers/*/meta`.
 Denial (`request deny ID [--reason TEXT]`) leaves the profile untouched and
 the client exits 3, which the agent is told to read as a final answer rather
 than a retry. The reason is printed by the agent's `custody-request`
-(`refused - TEXT`), for all three kinds, so a refusal can point at what to
+(`refused - TEXT`), for every kind, so a refusal can point at what to
 use instead. In `request answer` it is the rest of the line after the
 denial: `2d already mounted, see /workspace/igaptly` for one row,
 `d not today` for every listed row. Nothing happens without an operator: there is no auto-approval and
@@ -359,7 +408,7 @@ Each jail runner starts its own broker (`llm-custody serve`) and binds
 
 | Socket | Bound into the jail | Verbs |
 |--------|--------------------|-------|
-| `request.sock` | yes, at `/run/custody-request.sock` | `request` (a package or a mount) |
+| `request.sock` | yes, at `/run/custody-request.sock` | `request` (a package, a mount, a domain or a host command) |
 | `control.sock` | **never** | `list`, `approve`, `deny` |
 
 That split is the whole authorization model, and it is the reason there are
@@ -372,7 +421,9 @@ choosing a URL to fetch with the host's network and the host's nix is the
 operator's call. Host-side `add` still takes full refs. A mount request is
 restricted the same way to an absolute path with no `..` in it, and carries
 no mode: read-write access to a real host tree is never something the jail
-gets to ask for by name.
+gets to ask for by name. A host command is the one request with no grammar
+that makes it safe, only limits that keep it readable: the approval is the
+whole control.
 
 ### Being told, instead of polling
 
@@ -402,13 +453,13 @@ has stopped the agent until you answer.
 ```console
 2 pending package request(s)
 
-   1  pdftocairo  2s  pi ~/devel/llm-custody
+   1  [package] pdftocairo  2s  pi ~/devel/llm-custody
       needs pdftocairo for the thing
-   2  shellcheck  1s  pi ~/devel/llm-custody
+   2  [package] shellcheck  1s  pi ~/devel/llm-custody
       needs shellcheck for the thing
 
   type 1-2 to approve, 1d-2d to deny, r to refresh, q to quit
-  a approves all (asks the mode of each mount, domains for this session), d denies all
+  a approves all (asks the mode of each mount, confirms each exec, domains for this session), d denies all
   text after a denial is the reason the agent gets: 1d not needed, use X
 > 
 ```
@@ -1284,8 +1335,8 @@ visible without the tool knowing about it.
 
 - A tool that switches to the alternate screen (a fullscreen renderer) has
   the card painted into its top right corner from the start: the same card
-  as before launch, plus the live `unsynced` and `requests` counts and the
-  line `This card will hide itself on your first Enter`.
+  as before launch, plus a row for the live `unsynced` and `requests`
+  counts while either is above zero.
 - The card takes no input. Your first Enter goes to the tool as usual and
   hides the card; the tool is then made to repaint what was under it.
 - F3 shows the card again, on the main screen too, or hides it. The tool

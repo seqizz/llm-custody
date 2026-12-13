@@ -121,6 +121,7 @@ pkgs.writeShellApplication {
     RESUME_MODE=""
     RESUME_ARG=""
     RW_SKILLS=0
+    ALLOW_HOST_EXEC=0
     DANGEROUS=0
     X11=0
     DRYRUN=0
@@ -291,6 +292,10 @@ pkgs.writeShellApplication {
       --rw-skills           Mount skills read-write (default: read-only). Only
                              for deliberate in-jail skill maintenance - an
                              agent can edit files the host then reads
+      --allow-host-exec     Let the agent ask for single commands to be run
+                             on this host (custody-request --exec). Each one
+                             still needs an approval, where it is shown in
+                             full. Without this flag such a request fails
       --mask GLOB           Hide files/dirs matching GLOB inside the workspace
                              (binds empty file/dir over each match, repeatable)
       --no-net-filter       Disable network filtering (unrestricted access)
@@ -382,6 +387,7 @@ pkgs.writeShellApplication {
           fi
           DANGEROUS=1; shift ;;
         --rw-skills)     RW_SKILLS=1; shift ;;
+        --allow-host-exec) ALLOW_HOST_EXEC=1; shift ;;
         --x11)           X11=1; shift ;;
         --mask)          need_arg "$@"; MASK_PATTERNS+=("$2"); shift 2 ;;
         --sync-exclude)  need_arg "$@"; SYNC_EXCLUDES+=("$2"); shift 2 ;;
@@ -2059,6 +2065,13 @@ pkgs.writeShellApplication {
       # is in view. LLMCUSTODY_NOTIFY_HOOK is the operator's override and is
       # read by the broker itself, so only the unset case is decided here;
       # set but empty means no hook at all.
+      # Host commands are refused by the broker unless this launch asked for
+      # them: an approval is one keystroke, and a session that was never
+      # meant to reach the host should have no such request to mistype it on.
+      BROKER_EXEC_ARGS=()
+      if [ "$ALLOW_HOST_EXEC" = "1" ]; then
+        BROKER_EXEC_ARGS=(--allow-exec)
+      fi
       BROKER_HOOK_ARGS=()
       if [ -z "''${LLMCUSTODY_NOTIFY_HOOK+set}" ]; then
         BROKER_HOOK_ARGS=(--notify-hook "${notifyDesktop}")
@@ -2067,6 +2080,7 @@ pkgs.writeShellApplication {
         --broker-id "$$" --label "${name} $WORKSPACE_HOST" \
         --uservar "$USERVAR_ON" --mount-cmd "$RUNDIR/mount" \
         "''${BROKER_DOMAIN_ARGS[@]+"''${BROKER_DOMAIN_ARGS[@]}"}" \
+        "''${BROKER_EXEC_ARGS[@]+"''${BROKER_EXEC_ARGS[@]}"}" \
         "''${BROKER_HOOK_ARGS[@]+"''${BROKER_HOOK_ARGS[@]}"}" \
         >"$RUNDIR/broker.log" 2>&1 &
       BROKER_PID=$!

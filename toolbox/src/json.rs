@@ -283,6 +283,19 @@ pub fn escape_into(out: &mut String, s: &str) {
     out.push('"');
 }
 
+/// A JSON array of strings, for `Obj::raw`.
+pub fn str_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        escape_into(&mut out, item);
+    }
+    out.push(']');
+    out
+}
+
 /// Builds one flat `{"k":"v",...}` message. The protocol has no nested objects
 /// except the request list, which `Obj::raw` covers.
 pub struct Obj {

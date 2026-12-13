@@ -132,6 +132,39 @@
     the cause of the failure is something else. If `custody-request` is
     missing, name the domain in your reply instead.
 
+    ## Sandbox: asking for a host command
+
+    Some things exist only outside this sandbox: a service's state, a file
+    under a path that is not mounted, a build that needs the host's nix. For
+    one of those, ask the operator to run a single command on the host:
+
+        custody-request --reason "<why you need it>" --exec <command> [<arg>...]
+
+    This works only in a session the operator launched with
+    `--allow-host-exec`. In any other session the request fails at once with
+    "host commands are not enabled": that is a setting, so do not retry, and
+    name the command in your reply instead.
+
+    Everything after `--exec` is the command, so `--reason` goes before it.
+    It is run without a shell, as exactly those arguments, in the host
+    directory this session was launched from, with no input. The operator
+    reads the command as you wrote it before deciding, so keep it short and
+    plain. For a pipeline or a redirection ask for `sh -c '<script>'`, on
+    one line. Paths are host paths: `/workspace` does not exist there.
+
+    That blocks like a package request. Once the command has finished, its
+    stdout and stderr are printed on this command's stdout and stderr, each
+    stream whole and stdout first, followed by a line with its exit status.
+    Exit status 0 means it ran and exited 0; 5 means it ran and failed, with
+    the real status on that line; 3 and 4 mean what they mean for a package.
+    Output past 1 MiB per stream is dropped, and a command still running
+    after ten minutes is killed.
+
+    Ask for a read-only command where one answers the question, one command
+    per call, and never for something to work around a refusal. If
+    `custody-request` is missing, put the command in your reply and let the
+    operator run it.
+
     ## Sandbox: hidden files
 
     The operator can hide paths from this sandbox, typically secrets and

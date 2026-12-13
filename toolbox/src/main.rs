@@ -48,7 +48,7 @@ Usage: llm-custody [--dir PATH] [--pid PID] [--pause] <command> [ARG...]
   session list      the live sessions and what each one has outstanding
   info              where the runners, state, toolbox and live sessions are
                     on this host
-  request ...       the package, mount and domain requests jailed agents
+  request ...       the package, mount, domain and exec requests jailed agents
                     wait on
   toolbox ...       the package profile every jail sees on its PATH
   lease ...         how long an added package survives without being used

@@ -8,11 +8,12 @@
 //! session's own mount launcher (`--mount-cmd`), the same command the
 //! operator's keybinding runs, and an approved domain request runs the
 //! session's domain launcher (`--domain-cmd`), the same one behind
-//! `llm-custody domain`.
+//! `llm-custody domain`. An approved exec request runs the agent's command
+//! once, here, and sends its output down the waiting client's connection.
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -37,6 +38,14 @@ const POLL: Duration = Duration::from_millis(200);
 /// immediately instead of being queued.
 const MAX_PENDING: usize = 32;
 
+/// How often a running host command is checked for having exited.
+const EXEC_POLL: Duration = Duration::from_millis(50);
+
+/// How long the output of a host command is still collected after it exited.
+/// Something it left running in the background keeps the pipes open, and the
+/// answer must not wait for that to end.
+const EXEC_DRAIN: Duration = Duration::from_secs(2);
+
 pub struct ServeOpts {
     pub broker_id: String,
     pub label: String,
@@ -56,6 +65,20 @@ pub struct ServeOpts {
     /// a network filter, where every domain is reachable already and a domain
     /// request is answered with an error on the spot.
     pub domain_cmd: Option<PathBuf>,
+    /// Whether this jail may ask for host commands at all. Off unless the
+    /// operator launched the jail with `--allow-host-exec`; an exec request
+    /// is then answered with an error on the spot.
+    pub allow_exec: bool,
+    /// How long an approved host command may run before it is killed.
+    pub exec_timeout: Duration,
+}
+
+/// One output stream of a host command: the first `MAX_EXEC_OUTPUT` bytes,
+/// and how many more were read and thrown away.
+#[derive(Default, Clone)]
+struct Capture {
+    data: Vec<u8>,
+    dropped: u64,
 }
 
 /// What an approval did, which depends on what was asked for.
@@ -68,6 +91,10 @@ enum Done {
     Mount { guest: String, host: String, mode: String },
     /// How long the domain stays allowed: `session` or `persist`.
     Domain { scope: String },
+    /// A host command that was started. `code` is its exit status, absent
+    /// when a signal ended it; `result` says either in words, along with
+    /// anything cut from the output.
+    Exec { code: Option<i32>, result: String, stdout: Capture, stderr: Capture },
 }
 
 impl Done {
@@ -75,7 +102,7 @@ impl Done {
     /// reply and the jail client's differ on purpose: the operator is told
     /// the mount mode they chose and gets `commands` even when it is empty,
     /// while the client's reply names only what it can act on, and its
-    /// reader tells the three kinds apart by which field is present.
+    /// reader tells the kinds apart by which field is present.
     fn fields(&self, for_operator: bool) -> Vec<(&'static str, String)> {
         match self {
             Done::Package { commands } if commands.is_empty() && !for_operator => Vec::new(),
@@ -87,7 +114,43 @@ impl Done {
                 vec![("guest", guest.clone()), ("host", host.clone())]
             }
             Done::Domain { scope } => vec![("scope", scope.clone())],
+            Done::Exec { code, result, stdout, stderr } => {
+                let mut f = vec![
+                    ("exit", code.map(|c| c.to_string()).unwrap_or_default()),
+                    ("result", result.clone()),
+                ];
+                // The output itself goes to the client as messages of its
+                // own; the operator is told how much of it there was.
+                if for_operator {
+                    f.push(("stdout_bytes", stdout.data.len().to_string()));
+                    f.push(("stderr_bytes", stderr.data.len().to_string()));
+                }
+                f
+            }
         }
+    }
+
+    /// Send a host command's output to the jail client, ahead of the final
+    /// reply: all of stdout, then all of stderr, in messages small enough for
+    /// the client's line limit. Nothing to send for the other kinds.
+    fn send_output(&self, stream: &mut UnixStream) -> Result<()> {
+        if let Done::Exec { stdout, stderr, .. } = self {
+            for (name, capture) in [("stdout", stdout), ("stderr", stderr)] {
+                // A command's output is bytes and the protocol is UTF-8.
+                let text = String::from_utf8_lossy(&capture.data);
+                for piece in chunks(&text, proto::EXEC_CHUNK) {
+                    proto::write_message(
+                        stream,
+                        &json::Obj::new()
+                            .str("status", proto::STATUS_OUTPUT)
+                            .str("stream", name)
+                            .str("data", piece)
+                            .finish(),
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The word for having done it, for the note an operator gets when the
@@ -97,8 +160,25 @@ impl Done {
             Done::Package { .. } => "installed",
             Done::Mount { .. } => "mounted",
             Done::Domain { .. } => "allowed",
+            Done::Exec { .. } => "ran",
         }
     }
+}
+
+/// `text` in pieces of at most `max` bytes, cut between characters.
+fn chunks(text: &str, max: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut end = rest.len().min(max);
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (piece, tail) = rest.split_at(end);
+        out.push(piece);
+        rest = tail;
+    }
+    out
 }
 
 enum Outcome {
@@ -111,11 +191,16 @@ enum Outcome {
 }
 
 struct Pending {
-    /// `proto::KIND_PACKAGE`, `proto::KIND_MOUNT` or `proto::KIND_DOMAIN`.
+    /// `proto::KIND_PACKAGE`, `proto::KIND_MOUNT`, `proto::KIND_DOMAIN` or
+    /// `proto::KIND_EXEC`.
     kind: String,
-    /// The nixpkgs attribute, the host path of a mount request, or the
-    /// lowercased name of a domain request.
+    /// The nixpkgs attribute, the host path of a mount request, the
+    /// lowercased name of a domain request, or a host command in the form
+    /// it is shown (`proto::quote_argv`).
     attr: String,
+    /// The host command of an exec request as it will be executed; empty for
+    /// every other kind.
+    argv: Vec<String>,
     reason: String,
     created: u64,
     tx: Sender<Outcome>,
@@ -134,6 +219,11 @@ struct Broker {
     notify_hook: Option<PathBuf>,
     mount_cmd: Option<PathBuf>,
     domain_cmd: Option<PathBuf>,
+    allow_exec: bool,
+    exec_timeout: Duration,
+    /// Where a host command runs: the directory this broker was started in,
+    /// which is the directory the jail was launched from.
+    cwd: PathBuf,
     /// Last count published to the terminal. Emission is on change only -
     /// nothing is gained by repeating a count, and an agent that spams
     /// requests should not get to decide how often this writes to a terminal.
@@ -167,6 +257,11 @@ client's connection open until the operator answers.
   --domain-cmd PATH  the session's domain launcher; an approved domain
                      request runs it as `add [--persist] -- NAME`. Without
                      it (no network filter) a domain request fails at once
+  --allow-exec       accept exec requests (one command run on this host, on
+                     approval). Without it they fail at once
+  --exec-timeout PERIOD
+                     how long an approved host command may run before it is
+                     killed (default 10m)
 
 Also runs one prune and gc in the background, which is what keeps expired
 leases from accumulating without anyone remembering to look.
@@ -192,6 +287,8 @@ pub fn cmd_serve(tb: Toolbox, args: &[String]) -> Result<()> {
         .map(PathBuf::from);
     let mut mount_cmd = None;
     let mut domain_cmd = None;
+    let mut allow_exec = false;
+    let mut exec_timeout = Duration::from_secs(10 * 60);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -222,6 +319,14 @@ pub fn cmd_serve(tb: Toolbox, args: &[String]) -> Result<()> {
                 match args.get(i) {
                     Some(v) => domain_cmd = Some(PathBuf::from(v)),
                     None => return usage_err("--domain-cmd needs a path"),
+                }
+            }
+            "--allow-exec" => allow_exec = true,
+            "--exec-timeout" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => exec_timeout = util::parse_duration(v, 'm')?,
+                    None => return usage_err("--exec-timeout needs a period, e.g. 10m"),
                 }
             }
             "--broker-id" => {
@@ -262,6 +367,8 @@ pub fn cmd_serve(tb: Toolbox, args: &[String]) -> Result<()> {
             notify_hook,
             mount_cmd,
             domain_cmd,
+            allow_exec,
+            exec_timeout,
         },
     )
 }
@@ -335,6 +442,9 @@ pub fn serve(layout: Layout, opts: ServeOpts) -> Result<()> {
         notify_hook: opts.notify_hook.clone(),
         mount_cmd: opts.mount_cmd.clone(),
         domain_cmd: opts.domain_cmd.clone(),
+        allow_exec: opts.allow_exec,
+        exec_timeout: opts.exec_timeout,
+        cwd: util::ctx(std::env::current_dir(), "reading the working directory")?,
         last_published: Mutex::new(None),
     });
     // Start from a known-empty queue rather than leaving whatever a previous
@@ -523,6 +633,105 @@ fn run_domain(launcher: &Path, persist: bool, name: &str) -> Result<String> {
     })
 }
 
+/// The command line of an approved host command.
+///
+/// The argument vector goes to exec as it was shown to the operator, with no
+/// shell in between. The command is the leader of a process group of its
+/// own, so a timeout can kill what it started along with it.
+fn exec_command(argv: &[String], cwd: &Path) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0);
+    cmd
+}
+
+/// Read one output pipe to its end on a thread, keeping the first
+/// `MAX_EXEC_OUTPUT` bytes. Reading on past that is what keeps a command
+/// with more to say from blocking on a full pipe. The receiver gets a
+/// message once the pipe has closed.
+fn capture(pipe: Option<impl Read + Send + 'static>) -> (Arc<Mutex<Capture>>, Receiver<()>) {
+    let shared = Arc::new(Mutex::new(Capture::default()));
+    let (tx, rx) = mpsc::channel();
+    if let Some(mut pipe) = pipe {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let mut c = shared.lock().unwrap();
+                let keep = n.min(proto::MAX_EXEC_OUTPUT - c.data.len());
+                c.data.extend_from_slice(&buf[..keep]);
+                c.dropped += (n - keep) as u64;
+            }
+            let _ = tx.send(());
+        });
+    }
+    (shared, rx)
+}
+
+/// Run an approved host command to its end, or to `limit`, and collect what
+/// it wrote. `Err` only when it could not be started; a command that ran and
+/// failed is a result the agent asked for.
+fn run_exec(argv: &[String], cwd: &Path, limit: Duration) -> Result<Done> {
+    let mut child = util::ctx(
+        exec_command(argv, cwd).spawn(),
+        format!("starting {} in {}", argv[0], cwd.display()),
+    )?;
+    let (stdout, stdout_done) = capture(child.stdout.take());
+    let (stderr, stderr_done) = capture(child.stderr.take());
+
+    let deadline = Instant::now() + limit;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(_) => break None,
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            // The whole group: the command may be a shell whose child is the
+            // thing that hangs.
+            unsafe { signals::kill(-(child.id() as i32), signals::SIGKILL) };
+            break child.wait().ok();
+        }
+        std::thread::sleep(EXEC_POLL);
+    };
+    let drain = Instant::now() + EXEC_DRAIN;
+    for done in [stdout_done, stderr_done] {
+        let _ = done.recv_timeout(drain.saturating_duration_since(Instant::now()));
+    }
+    let stdout = stdout.lock().unwrap().clone();
+    let stderr = stderr.lock().unwrap().clone();
+
+    use std::os::unix::process::ExitStatusExt;
+    let code = status.and_then(|s| s.code());
+    let mut result = match (timed_out, code, status.and_then(|s| s.signal())) {
+        (true, _, _) => format!("killed after running for {}", util::human_duration(limit)),
+        (_, Some(code), _) => format!("exit status {code}"),
+        (_, _, Some(sig)) => format!("killed by signal {sig}"),
+        _ => "exit status unknown".to_string(),
+    };
+    for (name, c) in [("stdout", &stdout), ("stderr", &stderr)] {
+        if c.dropped > 0 {
+            result.push_str(&format!(
+                ", {name} cut after {} bytes ({} more dropped)",
+                c.data.len(),
+                c.dropped
+            ));
+        }
+    }
+    Ok(Done::Exec { code: if timed_out { None } else { code }, result, stdout, stderr })
+}
+
 /// Environment variable naming the broker directory to the notification hook.
 const HOOK_DIR_ENV: &str = "LLMCUSTODY_BROKER_DIR";
 
@@ -675,7 +884,7 @@ impl Broker {
         // This socket has exactly one verb. Approval lives on the control
         // socket, which is never bound into a jail - see proto.rs.
         if msg.str_field("op") != "request" {
-            return fail("this socket only accepts package, mount and domain requests");
+            return fail("this socket only accepts package, mount, domain and exec requests");
         }
 
         // A message with no kind is a package request from a client built
@@ -685,11 +894,33 @@ impl Broker {
             k => k.to_string(),
         };
         let mut attr = msg.str_field("attr").to_string();
+        let mut argv: Vec<String> = Vec::new();
         let reason = msg.str_field("reason").trim().to_string();
         match kind.as_str() {
             proto::KIND_PACKAGE => proto::validate_attr(&attr)?,
             proto::KIND_MOUNT => proto::validate_mount_ask(&attr)?,
             proto::KIND_DOMAIN => attr = proto::validate_domain(&attr)?,
+            proto::KIND_EXEC => {
+                // Before anything is queued or announced: a session that
+                // was not launched for it never puts a host command in
+                // front of the operator, so none can be approved by a slip.
+                if !self.allow_exec {
+                    return fail(
+                        "host commands are not enabled for this session - the operator \
+                         has to launch it with --allow-host-exec",
+                    );
+                }
+                for arg in msg.get("argv").and_then(json::Json::as_arr).unwrap_or(&[]) {
+                    match arg.as_str() {
+                        Some(a) => argv.push(a.to_string()),
+                        None => return fail("a host command is an array of strings"),
+                    }
+                }
+                proto::validate_exec_argv(&argv)?;
+                // Derived here, never taken from the client: the line the
+                // operator reads has to be the vector that runs.
+                attr = proto::quote_argv(&argv);
+            }
             other => return fail(format!("unknown request kind: {other}")),
         }
         proto::validate_reason(&reason)?;
@@ -719,6 +950,7 @@ impl Broker {
                 Pending {
                     kind: kind.clone(),
                     attr: attr.clone(),
+                    argv,
                     reason: reason.clone(),
                     created: util::now_secs(),
                     tx,
@@ -730,6 +962,7 @@ impl Broker {
             match kind.as_str() {
                 proto::KIND_MOUNT => "mount ",
                 proto::KIND_DOMAIN => "domain ",
+                proto::KIND_EXEC => "exec ",
                 _ => "",
             },
             if reason.is_empty() { "no reason given" } else { &reason }
@@ -754,6 +987,7 @@ impl Broker {
         let outcome = self.wait_for_outcome(&id, &rx, &mut reader, stream);
         let reply = match outcome {
             Some(Outcome::Approved(done)) => {
+                done.send_output(stream)?;
                 let mut o = proto::ok_response().str("id", &id).str("attr", &attr);
                 for (key, value) in &done.fields(false) {
                     o = o.str(key, value);
@@ -797,7 +1031,6 @@ impl Broker {
             // after its request, so any readable byte is either EOF or a
             // protocol violation.
             let mut byte = [0u8; 1];
-            use std::io::Read;
             match reader.read(&mut byte) {
                 Ok(0) => {
                     self.forget(id);
@@ -820,8 +1053,10 @@ impl Broker {
                 }
             }
 
-            if Instant::now() >= deadline {
-                self.forget(id);
+            // Only a request still in the queue is unanswered. One that an
+            // approval already took out is being installed, mounted or run,
+            // and its outcome arrives on the channel when that is done.
+            if Instant::now() >= deadline && self.forget(id) {
                 util::note(format!("request {id}: timed out"));
                 return Some(Outcome::TimedOut(format!(
                     "nobody answered within {}",
@@ -833,8 +1068,9 @@ impl Broker {
 
     /// Drop a request nobody will answer any more (the client went away, or
     /// the hold time ran out) and republish the queue, so a badge does not
-    /// keep advertising work the operator can no longer act on.
-    fn forget(&self, id: &str) {
+    /// keep advertising work the operator can no longer act on. Returns
+    /// whether the request was still queued.
+    fn forget(&self, id: &str) -> bool {
         // Only when this call is the one that removed it. A client that hangs
         // up while its approval is still building lands here with the entry
         // already gone, and announcing then would fire a `dropped` hook for a
@@ -842,8 +1078,12 @@ impl Broker {
         // no longer anything to read it from. The queue is also unchanged in
         // that case, so there is nothing to republish.
         let gone = self.pending.lock().unwrap().remove(id);
-        if let Some(p) = gone {
-            self.announce("dropped", id, &p.attr, &p.reason);
+        match gone {
+            Some(p) => {
+                self.announce("dropped", id, &p.attr, &p.reason);
+                true
+            }
+            None => false,
         }
     }
 
@@ -908,6 +1148,7 @@ impl Broker {
         proto::ok_response()
             .str("broker", &self.id)
             .str("label", &self.label)
+            .str("cwd", &self.cwd.to_string_lossy())
             .num("started", self.started)
             .raw("requests", &arr)
             .finish()
@@ -920,7 +1161,8 @@ impl Broker {
     /// runs the session's mount launcher instead, with the mode the operator
     /// chose (`mode`; empty means read-only), and a domain request runs the
     /// session's domain launcher (`mode` is `session` or `persist`, empty
-    /// means `session`).
+    /// means `session`). An exec request runs its command on the host, from
+    /// the directory the jail was launched in, and takes neither.
     ///
     /// `path` is the operator's own host path for a mount request, replacing
     /// the one the agent asked for; empty keeps the agent's. The agent names
@@ -981,7 +1223,7 @@ impl Broker {
                         }
                     }
                 }
-                // The mode means nothing for a package.
+                // The mode means nothing for a package or a host command.
                 _ => {
                     if !path.is_empty() {
                         return fail("a path only applies to a mount request");
@@ -1004,8 +1246,20 @@ impl Broker {
 
         // Each kind differs only in what it runs and what that produces;
         // delivering the outcome and reporting a failure are the same for
-        // all three, below.
+        // all of them, below.
         let done: Result<Done> = match (kind.as_str(), &launcher) {
+            (proto::KIND_EXEC, _) => {
+                util::note(format!(
+                    "request {id}: approved, running in {}: {}",
+                    self.cwd.display(),
+                    p.attr
+                ));
+                let done = run_exec(&p.argv, &self.cwd, self.exec_timeout);
+                if let Ok(Done::Exec { result, .. }) = &done {
+                    util::note(format!("request {id}: {result}"));
+                }
+                done
+            }
             (proto::KIND_DOMAIN, Some(launcher)) => {
                 util::note(format!("request {id}: approved, allowing {} ({mode})", p.attr));
                 run_domain(launcher, mode == "persist", &p.attr).map(|scope| Done::Domain { scope })
@@ -1087,6 +1341,7 @@ mod signals {
 
     const SIGHUP: i32 = 1;
     const SIGINT: i32 = 2;
+    pub const SIGKILL: i32 = 9;
     const SIGTERM: i32 = 15;
 
     /// `prctl(2)`'s PR_SET_PDEATHSIG.
@@ -1103,6 +1358,7 @@ mod signals {
         fn _exit(code: i32) -> !;
         fn prctl(option: i32, ...) -> i32;
         fn getppid() -> i32;
+        pub fn kill(pid: i32, sig: i32) -> i32;
     }
 
     /// Ask the kernel to SIGTERM this process when its parent dies.
@@ -1303,6 +1559,92 @@ mod tests {
         assert!(err.msg.contains("refused x.com"), "{}", err.msg);
         assert!(err.msg.contains("invalid name"), "{}", err.msg);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    /// The agent's vector is the program and its arguments, unchanged, and
+    /// nothing in it is given to a shell.
+    #[test]
+    fn exec_command_is_the_argv_as_asked() {
+        let cmd = exec_command(&argv(&["echo", "a; rm -rf /", "$(id)"]), Path::new("/srv"));
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(cmd.get_program(), OsStr::new("echo"));
+        assert_eq!(args, [OsStr::new("a; rm -rf /"), OsStr::new("$(id)")]);
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/srv")));
+    }
+
+    #[test]
+    fn a_host_command_returns_both_streams_and_its_status() {
+        let _exec = util::exec_test_lock();
+        if !Path::new("/bin/sh").exists() {
+            eprintln!("SKIP: no /bin/sh to run");
+            return;
+        }
+        let script = "echo out; echo err >&2; exit 7";
+        let done = run_exec(&argv(&["/bin/sh", "-c", script]), Path::new("/"), Duration::from_secs(30))
+            .expect("started");
+        match &done {
+            Done::Exec { code, result, stdout, stderr } => {
+                assert_eq!(*code, Some(7));
+                assert_eq!(result, "exit status 7");
+                assert_eq!(stdout.data, b"out\n");
+                assert_eq!(stderr.data, b"err\n");
+            }
+            _ => panic!("not an exec outcome"),
+        }
+        assert_eq!(
+            done.fields(false),
+            vec![("exit", "7".to_string()), ("result", "exit status 7".to_string())]
+        );
+        assert_eq!(done.fields(true).len(), 4);
+        assert_eq!(done.verb(), "ran");
+    }
+
+    #[test]
+    fn a_host_command_that_cannot_start_is_an_error() {
+        let _exec = util::exec_test_lock();
+        let r = run_exec(&argv(&["/nonexistent/llm-custody-x"]), Path::new("/"), Duration::from_secs(5));
+        assert!(r.is_err());
+    }
+
+    /// The limit kills the command, and a background process holding the
+    /// pipes open does not hold the answer.
+    #[test]
+    fn a_host_command_past_its_limit_is_killed() {
+        let _exec = util::exec_test_lock();
+        if !Path::new("/bin/sh").exists() {
+            eprintln!("SKIP: no /bin/sh to run");
+            return;
+        }
+        let started = Instant::now();
+        let done = run_exec(
+            &argv(&["/bin/sh", "-c", "echo before; sleep 60"]),
+            Path::new("/"),
+            Duration::from_millis(300),
+        )
+        .expect("started");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        match done {
+            Done::Exec { code, result, stdout, .. } => {
+                assert_eq!(code, None);
+                assert!(result.starts_with("killed after"), "{result}");
+                assert_eq!(stdout.data, b"before\n");
+            }
+            _ => panic!("not an exec outcome"),
+        }
+    }
+
+    #[test]
+    fn output_is_cut_between_characters() {
+        assert!(chunks("", 4).is_empty());
+        assert_eq!(chunks("abcdef", 4), ["abcd", "ef"]);
+        // A two-byte character that would straddle the cut moves whole.
+        assert_eq!(chunks("abc\u{e9}d", 4), ["abc", "\u{e9}d"]);
+        let long = "x".repeat(proto::EXEC_CHUNK * 2 + 1);
+        assert_eq!(chunks(&long, proto::EXEC_CHUNK).len(), 3);
     }
 
     /// The reply fields are the wire contract with the jail client and the

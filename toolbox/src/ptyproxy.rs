@@ -49,7 +49,8 @@ type it.
   --card FILE          text of the card painted into the top right corner,
                        as written (colours included)
   --status LABEL=FILE  one more row under the card: LABEL and the first line
-                       of FILE, read again while the card is shown. Repeatable
+                       of FILE, read again while the card is shown. The row
+                       is left out while that line is empty or 0. Repeatable
   --pinned             show the card whenever CMD is on the alternate screen,
                        without a key press
 
@@ -299,10 +300,6 @@ struct Screen {
 /// cursor save that 1049 adds.
 const ALT_MODES: [&[u8]; 3] = [b"\x1b[?1049", b"\x1b[?1047", b"\x1b[?47"];
 
-/// The last line of the card, the only way an operator learns how it goes
-/// away.
-const HIDE_HINT: &str = "This card will hide itself on your first Enter";
-
 impl Screen {
     fn new(pinned: bool) -> Self {
         Screen {
@@ -437,17 +434,23 @@ impl Screen {
         let Some(cells) = card_cells(&self.lines) else {
             return (Vec::new(), false);
         };
+        // A card that lost a row (a status count went back to zero) uncovers
+        // cells only the tool can fill again.
+        let mut uncovered = false;
         let frames = match self.painted {
             None => slide_widths(cells.1)
                 .into_iter()
                 .map(|w| paint(&self.lines, narrowed(cells, w)))
                 .collect(),
             // A card that moved or shrank leaves its old cells behind.
-            Some(old) if old != cells => vec![[blank(old), paint(&self.lines, cells)].concat()],
+            Some(old) if old != cells => {
+                uncovered = old.0 > cells.0;
+                vec![[blank(old), paint(&self.lines, cells)].concat()]
+            }
             Some(_) => vec![paint(&self.lines, cells)],
         };
         self.painted = Some(cells);
-        (frames, false)
+        (frames, uncovered)
     }
 }
 
@@ -543,19 +546,22 @@ fn write_tty(bytes: &[u8]) {
     let _ = out.flush();
 }
 
-/// The first line of a status file, `-` when there is none.
-fn status_value(file: &Path) -> String {
+/// The first line of a status file, None when there is nothing to report:
+/// no file, an empty line, or a count of zero. A status row is a call for
+/// the operator's attention, and a card that always carries the rows gives
+/// a zero the same place as a waiting request.
+fn status_value(file: &Path) -> Option<String> {
     let content = fs::read_to_string(file).unwrap_or_default();
     match content.lines().next().map(str::trim) {
-        Some(line) if !line.is_empty() => line.to_string(),
-        _ => "-".to_string(),
+        Some(line) if !line.is_empty() && line != "0" => Some(line.to_string()),
+        _ => None,
     }
 }
 
 /// The card as it is painted: the runner's card with a row per status file
-/// and the hint added inside its frame. The runner's card ends in the frame's
-/// bottom line, so the added rows go in above that line and take their left
-/// edge from it, colour included.
+/// that has something to report, added inside its frame. The runner's card
+/// ends in the frame's bottom line, so the added rows go in above that line
+/// and take their left edge from it, colour included.
 fn card_lines(opts: &Options) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     if let Some(card) = &opts.card {
@@ -565,9 +571,10 @@ fn card_lines(opts: &Options) -> Vec<String> {
     let bottom = lines.pop_if(|last| last.contains("└─"));
     let edge = bottom.as_ref().map_or(" ".to_string(), |b| b.replace("└─", "│"));
     for (label, file) in &opts.status {
-        lines.push(format!("{edge} {label:<9} {}", status_value(file)));
+        if let Some(value) = status_value(file) {
+            lines.push(format!("{edge} {label:<9} {value}"));
+        }
     }
-    lines.push(format!("{edge} {HIDE_HINT}"));
     lines.extend(bottom);
     lines
 }
@@ -979,10 +986,9 @@ mod tests {
     }
 
     #[test]
-    fn a_card_without_a_frame_ends_in_the_hint() {
+    fn no_card_and_no_status_is_no_lines() {
         let args: Vec<String> = ["--", "x"].iter().map(|s| s.to_string()).collect();
-        let lines = card_lines(&parse(&args).unwrap());
-        assert_eq!(lines.last().unwrap().trim(), HIDE_HINT);
+        assert!(card_lines(&parse(&args).unwrap()).is_empty());
     }
 
     #[test]
@@ -1007,10 +1013,23 @@ mod tests {
         let lines = card_lines(&parse(&args).unwrap());
         fs::remove_dir_all(&dir).unwrap();
 
-        assert_eq!(lines.len(), 5);
+        assert_eq!(lines.len(), 4);
         assert_eq!(lines[2], "\x1b[2m│\x1b[0m unsynced  3");
-        assert_eq!(lines[3], format!("\x1b[2m│\x1b[0m {HIDE_HINT}"));
-        assert_eq!(lines[4], "\x1b[2m└─\x1b[0m");
+        assert_eq!(lines[3], "\x1b[2m└─\x1b[0m");
+    }
+
+    #[test]
+    fn a_status_with_nothing_to_report_has_no_row() {
+        let dir = std::env::temp_dir().join(format!("ptyproxy-zero-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("zero"), "0\n").unwrap();
+        fs::write(dir.join("empty"), "").unwrap();
+        fs::write(dir.join("two"), "2\n").unwrap();
+        assert_eq!(status_value(&dir.join("zero")), None);
+        assert_eq!(status_value(&dir.join("empty")), None);
+        assert_eq!(status_value(&dir.join("missing")), None);
+        assert_eq!(status_value(&dir.join("two")), Some("2".to_string()));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

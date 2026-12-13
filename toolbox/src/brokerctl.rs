@@ -19,6 +19,11 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// Widest a request column is padded to. A host command can be far longer
+/// than a package name, and padding every row out to it would push the other
+/// columns off the screen.
+const MAX_COLUMN: usize = 48;
+
 /// Listing only reads an in-memory map, so a broker that cannot answer this
 /// promptly is wedged. Short, because a terminal integration calls it
 /// synchronously to build a picker and must not freeze the GUI on it.
@@ -34,6 +39,8 @@ pub struct Row {
     pub reason: String,
     pub age: u64,
     pub jail: String,
+    /// The host directory a host command of this jail runs in.
+    pub cwd: String,
 }
 
 /// A row from a broker built before mounts existed carries no kind.
@@ -44,15 +51,17 @@ fn kind_of(r: &Json) -> String {
     }
 }
 
-/// How a request reads in a listing: the attribute, `mount PATH` or
-/// `domain NAME`. A mount asked for by name says so, because approving it
-/// takes a path from the operator.
+/// How a request reads in a listing: its kind in square brackets, then what
+/// is asked for (`[package] ATTR`, `[mount] PATH`, `[domain] NAME`,
+/// `[exec] COMMAND`). The brackets keep the kind apart from the agent's own
+/// text, which for a host command can start with any word. A mount asked for
+/// by name says so, because approving it takes a path from the operator.
 fn describe(kind: &str, attr: &str) -> String {
     match kind {
-        proto::KIND_MOUNT if proto::is_mount_name(attr) => format!("mount {attr} (no path given)"),
-        proto::KIND_MOUNT => format!("mount {attr}"),
-        proto::KIND_DOMAIN => format!("domain {attr}"),
-        _ => attr.to_string(),
+        proto::KIND_MOUNT if proto::is_mount_name(attr) => {
+            format!("[{kind}] {attr} (no path given)")
+        }
+        _ => format!("[{kind}] {attr}"),
     }
 }
 
@@ -89,6 +98,7 @@ fn collect(layout: &Layout, quiet: bool) -> (Vec<Row>, usize) {
                 reason: r.str_field("reason").to_string(),
                 age: r.get("age").and_then(Json::as_u64).unwrap_or(0),
                 jail: label.clone(),
+                cwd: reply.str_field("cwd").to_string(),
             });
         }
     }
@@ -176,7 +186,7 @@ pub fn requests(layout: &Layout) -> Result<()> {
     // padding every one of them to a guessed width wastes the line that the
     // reason has to fit on.
     let w_id = rows.iter().map(|r| r.0.len()).max().unwrap_or(2).max(2);
-    let w_attr = rows.iter().map(|r| r.1.len()).max().unwrap_or(7).max(7);
+    let w_attr = rows.iter().map(|r| r.1.len()).max().unwrap_or(7).clamp(7, MAX_COLUMN);
     let w_age = rows.iter().map(|r| r.2.len()).max().unwrap_or(3).max(3);
     let w_jail = rows.iter().map(|r| r.3.len()).max().unwrap_or(4).max(4);
     println!(
@@ -186,7 +196,7 @@ pub fn requests(layout: &Layout) -> Result<()> {
     for (id, attr, age, jail, reason) in &rows {
         println!("{id:<w_id$}  {attr:<w_attr$}  {age:<w_age$}  {jail:<w_jail$}  {reason}");
     }
-    util::note("approve <id> to grant it (a mount: --mode ro|full|limited|nogit|overlay, default ro, --path PATH to mount another host path than the one asked for; a domain: --mode session|persist, default session), deny <id> [--reason TEXT] to refuse");
+    util::note("approve <id> to grant it (an exec request runs that command on the host; a mount: --mode ro|full|limited|nogit|overlay, default ro, --path PATH to mount another host path than the one asked for; a domain: --mode session|persist, default session), deny <id> [--reason TEXT] to refuse");
     Ok(())
 }
 
@@ -262,7 +272,14 @@ pub fn approve(layout: &Layout, id: &str, mode: &str, path: &str) -> Result<()> 
     let commands = reply.str_field("commands");
     let guest = reply.str_field("guest");
     let scope = reply.str_field("scope");
-    if !scope.is_empty() {
+    let result = reply.str_field("result");
+    if !result.is_empty() {
+        util::note(format!(
+            "{attr}: {result}; {} bytes of stdout and {} of stderr went to the jail",
+            reply.str_field("stdout_bytes"),
+            reply.str_field("stderr_bytes")
+        ));
+    } else if !scope.is_empty() {
         util::note(format!("{attr} allowed for the jail ({scope})"));
     } else if !guest.is_empty() {
         let host = match reply.str_field("host") {
@@ -405,9 +422,23 @@ fn parse_scope(line: &str) -> Option<Option<&'static str>> {
     }
 }
 
+/// The question before a host command is run: the whole command and where
+/// it runs, on lines of their own, and nothing but `y` starts it. `None` at
+/// end of input.
+fn confirm_exec(row: &Row) -> Result<Option<bool>> {
+    let (bold, off) = if colour() { ("\x1b[1m", "\x1b[0m") } else { ("", "") };
+    println!();
+    println!("  host command asked for by {}, runs in {}:", row.jail, row.cwd);
+    println!();
+    println!("    {bold}{}{off}", row.attr);
+    println!();
+    Ok(util::read_answer("  run it on the host? [y/N] ")?
+        .map(|l| matches!(l.to_ascii_lowercase().as_str(), "y" | "yes")))
+}
+
 /// Approve every row that was on screen when the operator answered. A
 /// package needs no further answer and a domain is allowed for this session
-/// only. A mount is asked its mode, one row at a time and with no default:
+/// only. A host command is confirmed like a single one, each on its own. A mount is asked its mode, one row at a time and with no default:
 /// how much of a host tree the jail may change is a decision about that one
 /// tree, and a single keystroke covering several of them must not make it.
 /// A mount that names no path is asked for one first. `q` at either question
@@ -423,6 +454,13 @@ fn parse_scope(line: &str) -> Option<Option<&'static str>> {
 pub fn approve_all(layout: &Layout, rows: &[Row]) -> Result<()> {
     let mut plan: Vec<(&Row, String, String)> = Vec::new();
     for r in rows {
+        if r.kind == proto::KIND_EXEC {
+            match confirm_exec(r)? {
+                Some(true) => plan.push((r, String::new(), String::new())),
+                _ => util::note(format!("{} left pending", describe(&r.kind, &r.attr))),
+            }
+            continue;
+        }
         if r.kind != proto::KIND_MOUNT {
             plan.push((r, String::new(), String::new()));
             continue;
@@ -526,7 +564,12 @@ fn render(rows: &[Row], colour: bool) {
     let (bold, dim, off) = if colour { ("\x1b[1m", "\x1b[2m", "\x1b[0m") } else { ("", "", "") };
     // Sized to the content, so the age and jail columns line up without
     // padding every row out to a guessed width.
-    let w_attr = rows.iter().map(|r| describe(&r.kind, &r.attr).len()).max().unwrap_or(0);
+    let w_attr = rows
+        .iter()
+        .map(|r| describe(&r.kind, &r.attr).len())
+        .max()
+        .unwrap_or(0)
+        .min(MAX_COLUMN);
     let ages: Vec<String> =
         rows.iter().map(|r| util::human_duration(Duration::from_secs(r.age))).collect();
     let w_age = ages.iter().map(|a| a.len()).max().unwrap_or(0);
@@ -567,7 +610,7 @@ fn render(rows: &[Row], colour: bool) {
     };
     println!("  {dim}{hint}{off}");
     println!(
-        "  {dim}a approves all (asks the mode of each mount, domains for this session), d denies all{off}"
+        "  {dim}a approves all (asks the mode of each mount, confirms each exec, domains for this session), d denies all{off}"
     );
     println!("  {dim}text after a denial is the reason the agent gets: 1d not needed, use X{off}");
 }
@@ -623,6 +666,14 @@ pub fn answer(layout: &Layout) -> Result<()> {
                         None => None,
                     },
                     proto::KIND_DOMAIN => ask_scope("allow", &rows[i].attr)?,
+                    proto::KIND_EXEC => match confirm_exec(&rows[i])? {
+                        Some(true) => Some(String::new()),
+                        Some(false) => {
+                            util::note("not run, the request stays pending");
+                            None
+                        }
+                        None => return Ok(()),
+                    },
                     _ => Some(String::new()),
                 };
                 let mode = match asked {
@@ -657,17 +708,19 @@ Usage: llm-custody [--dir PATH] [--pid PID] request <command> [ARG...]
 
 What jailed agents have asked for and are blocked on. A package goes into the
 toolbox profile, a mount attaches a host directory to the jail that asked, a
-domain is added to that jail's network whitelist.
+domain is added to that jail's network whitelist, an exec request runs one
+command on this host and returns its output to the agent.
 
   list             pending requests from every running jail (alias: ls)
                    [--json] machine-readable, for a terminal integration
   answer           the same queue, interactively: pick a numbered row to
                    approve or deny it without typing a request id (a mount
                    then asks for its host path and mode, a domain for
-                   session or persist)
+                   session or persist, an exec request shows the whole
+                   command and runs it only on `y`)
                    `a` approves every listed row (asking the mode of each
-                   mount, a domain for this session), `d` denies every
-                   listed row
+                   mount, confirming each exec, a domain for this session),
+                   `d` denies every listed row
                    text after a denial is the reason the agent is given:
                    `2d already mounted, see /workspace/x`, `d not today`
   approve ID       grant it and unblock the jail
@@ -675,6 +728,9 @@ domain is added to that jail's network whitelist.
                    attached (default ro), [--mode session|persist] how
                    long a domain stays allowed (default session); ignored
                    for a package
+                   an exec request is run as listed, without a shell, in
+                   the directory its jail was launched from, and without
+                   a further question: read the command in `list` first
                    [--path PATH] the host path to mount for a mount
                    request, replacing the one the agent asked for; needed
                    when the agent gave only a name
@@ -831,7 +887,7 @@ pub fn control_call(handle: &BrokerHandle, msg: &str, read_timeout: Option<Durat
     proto::write_message(&mut stream, msg)?;
     let peer = util::ctx(stream.try_clone(), "cloning control socket")?;
     let mut reader = BufReader::new(peer);
-    match proto::read_message(&mut reader)? {
+    match proto::read_message_capped(&mut reader, proto::MAX_CONTROL_LINE)? {
         Some(v) => Ok(v),
         None => fail(format!("broker {} closed the connection without answering", handle.id)),
     }
@@ -898,9 +954,11 @@ mod tests {
 
     #[test]
     fn a_named_mount_reads_as_needing_a_path() {
-        assert_eq!(describe(proto::KIND_MOUNT, "/srv/x"), "mount /srv/x");
-        assert_eq!(describe(proto::KIND_MOUNT, "igbackup"), "mount igbackup (no path given)");
-        assert_eq!(describe(proto::KIND_PACKAGE, "igbackup"), "igbackup");
+        assert_eq!(describe(proto::KIND_MOUNT, "/srv/x"), "[mount] /srv/x");
+        assert_eq!(describe(proto::KIND_MOUNT, "igbackup"), "[mount] igbackup (no path given)");
+        assert_eq!(describe(proto::KIND_PACKAGE, "igbackup"), "[package] igbackup");
+        assert_eq!(describe(proto::KIND_DOMAIN, "a.example.com"), "[domain] a.example.com");
+        assert_eq!(describe(proto::KIND_EXEC, "uname -a"), "[exec] uname -a");
     }
 
     #[test]

@@ -60,6 +60,25 @@ const MAX_LABEL: usize = 63;
 pub const KIND_PACKAGE: &str = "package";
 pub const KIND_MOUNT: &str = "mount";
 pub const KIND_DOMAIN: &str = "domain";
+/// A fourth kind that grants nothing lasting: one command, run once on the
+/// host by the broker, its output handed back to the jail client.
+pub const KIND_EXEC: &str = "exec";
+
+/// Arguments in one host command, the program name included.
+pub const MAX_EXEC_ARGS: usize = 64;
+/// Length of a host command in the form the operator reads (`quote_argv`).
+/// The bound is on that form because it is the one that travels in every
+/// later message and has to fit on a screen to be reviewed at all.
+pub const MAX_EXEC_SHOWN: usize = 2048;
+/// Bytes kept of each output stream of a host command; the rest is counted
+/// and dropped.
+pub const MAX_EXEC_OUTPUT: usize = 1024 * 1024;
+/// Output bytes per message to the jail client. A control character costs
+/// six bytes once escaped, and the message still has to fit in `MAX_LINE`.
+pub const EXEC_CHUNK: usize = 1024;
+/// A reply on the control socket. It never crosses into a jail, and a list
+/// of `MAX_PENDING` requests does not fit in `MAX_LINE`.
+pub const MAX_CONTROL_LINE: usize = 1024 * 1024;
 
 /// How long an approved domain stays allowed. `session` ends with the jail,
 /// `persist` also appends it to the state root's domains file so the next
@@ -216,6 +235,72 @@ pub fn validate_mount_ask(ask: &str) -> Result<()> {
     }
 }
 
+/// Characters that take no cell, or reorder the cells around them, when a
+/// terminal draws them. A command containing one could read differently from
+/// what it runs.
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// A host command is an argument vector, never a command line: the broker
+/// executes it without a shell, so what the operator approves is exactly what
+/// runs. An agent that wants a pipeline has to ask for `sh -c '...'` and the
+/// operator sees that spelled out.
+///
+/// It is reviewed in a terminal, hence no control characters (a newline
+/// would let the tail of a command scroll out of the prompt it is approved
+/// in) and nothing invisible.
+pub fn validate_exec_argv(argv: &[String]) -> Result<()> {
+    if argv.is_empty() || argv[0].is_empty() {
+        return fail("empty host command");
+    }
+    if argv.len() > MAX_EXEC_ARGS {
+        return fail(format!("host command has more than {MAX_EXEC_ARGS} arguments"));
+    }
+    if argv.iter().any(|a| a.chars().any(|c| c.is_control())) {
+        return fail("host command contains control characters (a newline counts, use ; in a script)");
+    }
+    if argv.iter().any(|a| a.chars().any(invisible)) {
+        return fail("host command contains invisible or direction-changing characters");
+    }
+    if quote_argv(argv).len() > MAX_EXEC_SHOWN {
+        return fail(format!("host command longer than {MAX_EXEC_SHOWN} bytes as shown to the operator"));
+    }
+    Ok(())
+}
+
+/// An argument vector as one line a POSIX shell would split back into the
+/// same arguments: the form a host command is listed, confirmed and logged
+/// in. Display only, nothing ever parses it.
+pub fn quote_argv(argv: &[String]) -> String {
+    let mut out = String::new();
+    for (i, arg) in argv.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let plain = !arg.is_empty()
+            && arg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
+        if plain {
+            out.push_str(arg);
+        } else {
+            out.push('\'');
+            out.push_str(&arg.replace('\'', "'\\''"));
+            out.push('\'');
+        }
+    }
+    out
+}
+
 /// Only bare nixpkgs attributes are accepted from a jail.
 ///
 /// Not a style preference: a flake reference is a URL, and a URL is a fetch
@@ -264,10 +349,16 @@ pub fn validate_reason(reason: &str) -> Result<()> {
 /// Read one newline-terminated message, refusing anything longer than
 /// `MAX_LINE`. `Ok(None)` is a clean end of stream, i.e. the peer hung up.
 pub fn read_message<R: Read>(reader: &mut BufReader<R>) -> Result<Option<Json>> {
+    read_message_capped(reader, MAX_LINE)
+}
+
+/// `read_message` with the caller's own bound, for the one reader whose peer
+/// is the broker itself (see `MAX_CONTROL_LINE`).
+pub fn read_message_capped<R: Read>(reader: &mut BufReader<R>, max: usize) -> Result<Option<Json>> {
     let mut buf = Vec::new();
-    // Capped by construction: `take` cannot yield more than MAX_LINE bytes, so
+    // Capped by construction: `take` cannot yield more than `max` bytes, so
     // a peer that never sends a newline gets dropped instead of growing this.
-    let n = match reader.take(MAX_LINE as u64).read_until(b'\n', &mut buf) {
+    let n = match reader.take(max as u64).read_until(b'\n', &mut buf) {
         Ok(n) => n,
         Err(e) => return fail(format!("reading request: {e}")),
     };
@@ -275,7 +366,7 @@ pub fn read_message<R: Read>(reader: &mut BufReader<R>) -> Result<Option<Json>> 
         return Ok(None);
     }
     if !buf.ends_with(b"\n") {
-        return fail(format!("message longer than {MAX_LINE} bytes, or not newline-framed"));
+        return fail(format!("message longer than {max} bytes, or not newline-framed"));
     }
     let text = match std::str::from_utf8(&buf) {
         Ok(t) => t,
@@ -321,6 +412,9 @@ pub const STATUS_OK: &str = "ok";
 pub const STATUS_DENIED: &str = "denied";
 pub const STATUS_ERROR: &str = "error";
 pub const STATUS_TIMEOUT: &str = "timeout";
+/// Not a final answer: one piece of a host command's output, sent to the
+/// jail client ahead of the `ok` that carries the exit status.
+pub const STATUS_OUTPUT: &str = "output";
 
 #[cfg(test)]
 mod tests {
@@ -338,6 +432,41 @@ mod tests {
         assert!(validate_mount_path(&format!("/{}", "a".repeat(MAX_PATH))).is_err());
         // A dot-dot inside a name is a name, not a traversal.
         assert!(validate_mount_path("/srv/a..b").is_ok());
+    }
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn exec_argv_rules() {
+        assert!(validate_exec_argv(&argv(&["systemctl", "status", "nginx"])).is_ok());
+        assert!(validate_exec_argv(&argv(&["sh", "-c", "ls /srv | wc -l; echo $HOME"])).is_ok());
+        // An empty argument is an argument, an empty program is not one.
+        assert!(validate_exec_argv(&argv(&["printf", ""])).is_ok());
+        assert!(validate_exec_argv(&argv(&[])).is_err());
+        assert!(validate_exec_argv(&argv(&[""])).is_err());
+        assert!(validate_exec_argv(&argv(&["sh", "-c", "true\nrm -rf /"])).is_err());
+        assert!(validate_exec_argv(&argv(&["echo", "\x1b[2J"])).is_err());
+        // Right-to-left override and zero width space.
+        assert!(validate_exec_argv(&argv(&["echo", "a\u{202e}b"])).is_err());
+        assert!(validate_exec_argv(&argv(&["echo", "a\u{200b}b"])).is_err());
+        assert!(validate_exec_argv(&vec!["x".to_string(); MAX_EXEC_ARGS + 1]).is_err());
+        assert!(validate_exec_argv(&argv(&["echo", &"a".repeat(MAX_EXEC_SHOWN)])).is_err());
+        // The bound is on the shown form: a quote is four bytes there.
+        assert!(validate_exec_argv(&argv(&["echo", &"'".repeat(MAX_EXEC_SHOWN / 4)])).is_err());
+    }
+
+    #[test]
+    fn argv_is_shown_the_way_a_shell_would_read_it() {
+        assert_eq!(quote_argv(&argv(&["ls", "-la", "/srv/data"])), "ls -la /srv/data");
+        assert_eq!(quote_argv(&argv(&["echo", "two words"])), "echo 'two words'");
+        assert_eq!(quote_argv(&argv(&["echo", ""])), "echo ''");
+        assert_eq!(quote_argv(&argv(&["echo", "it's"])), "echo 'it'\\''s'");
+        // Anything a shell would act on is inside quotes, so one argument
+        // cannot read as two commands.
+        assert_eq!(quote_argv(&argv(&["echo", "a;", "rm", "$(id)"])), "echo 'a;' rm '$(id)'");
+        assert_eq!(quote_argv(&argv(&["sh", "-c", "a | b"])), "sh -c 'a | b'");
     }
 
     #[test]

@@ -19,6 +19,10 @@ pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_DENIED: i32 = 3;
 /// A request nobody answered, or whose broker went away underneath it.
 pub const EXIT_UNANSWERED: i32 = 4;
+/// A host command the operator approved, which then ran and did not exit 0.
+/// A status of its own because the command's status cannot be passed
+/// through: 3 and 4 already mean something else.
+pub const EXIT_COMMAND_FAILED: i32 = 5;
 
 #[derive(Debug)]
 pub struct Error {

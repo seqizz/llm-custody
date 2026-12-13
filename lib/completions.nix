@@ -163,6 +163,11 @@ let
       desc = "Mount skills read-write instead of read-only";
     }
     {
+      flag = "--allow-host-exec";
+      arg = "none";
+      desc = "Let the agent request single host commands, each approved by the operator";
+    }
+    {
       flag = "--dangerous";
       arg = "none";
       desc = "Skip the permission prompts of the jailed tool";
@@ -408,7 +413,7 @@ let
     }
     {
       name = "request";
-      desc = "Package, mount and domain requests made by the jailed agents";
+      desc = "Package, mount, domain and exec requests made by the jailed agents";
       subs = [
         {
           name = "list";

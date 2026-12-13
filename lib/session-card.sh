@@ -44,6 +44,7 @@ print_card() {
   extras=""
   [ "$DANGEROUS" = "1" ] && extras="$extras ${C_RED}dangerous${C_RESET}"
   [ "$RW_SKILLS" = "1" ] && extras="$extras ${C_YELLOW}rw-skills${C_RESET}"
+  [ "$ALLOW_HOST_EXEC" = "1" ] && extras="$extras ${C_RED}host-exec${C_RESET}"
   [ "$X11" = "1" ] && extras="$extras ${C_YELLOW}x11${C_RESET}"
   [ "$SAME_PATH" = "1" ] && extras="$extras same-path"
   [ "$SYNC_DISCARD" = "1" ] && extras="$extras ${C_YELLOW}sync-discard${C_RESET}"
@@ -53,7 +54,11 @@ print_card() {
   card_row workspace "$ws_line"
   card_row mode "$mode_line"
   card_row network "$net_line"
-  card_row mounts "$mounts_line"
+  # Only when there is a mount, a mask or a sync exclude to report: where
+  # live mounts would land is no news on a launch that has none.
+  if [ "$EXTRA_MOUNT_COUNT" -gt 0 ] || [ "${#MASK_PATTERNS[@]}" -gt 0 ] || [ "${#SYNC_EXCLUDES[@]}" -gt 0 ]; then
+    card_row mounts "$mounts_line"
+  fi
   # One row per MCP profile, the name coloured by the most it may do.
   for i in "${!MCP_PROFILES[@]}"; do
     card_row mcp "$(mcp_level_colour "${MCP_LEVELS[$i]}")${MCP_PROFILES[$i]}${C_RESET}: ${MCP_SUMMARIES[$i]:-nothing served}"

@@ -2,23 +2,37 @@
 //!
 //! Reached inside the sandbox as `custody-request <attr> [--reason TEXT]`,
 //! `custody-request --mount <path|name> [--reason TEXT]` or
-//! `custody-request --domain <name> [--reason TEXT]`, which is the same binary
-//! under a different name. It sends one bounded message per attribute, path
-//! or domain to the broker socket bound into the jail, each on a connection
-//! of its own, and waits for the operator's answers on those connections.
+//! `custody-request --domain <name> [--reason TEXT]` or
+//! `custody-request [--reason TEXT] --exec <command> [<arg>...]`, which is the
+//! same binary under a different name. It sends one bounded message per
+//! attribute, path, domain or host command to the broker socket bound into
+//! the jail, each on a connection of its own, and waits for the operator's
+//! answers on those connections.
 //!
 //! Nothing here is trusted by the broker: the validation in proto.rs runs on
 //! the broker side too, and this copy exists only to fail fast with a readable
 //! message instead of a protocol error.
 
 use std::env;
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 use crate::json;
 use crate::proto;
-use crate::util::{fail, usage_err, Error, Result, EXIT_DENIED, EXIT_UNANSWERED};
+use crate::util::{
+    fail, usage_err, Error, Result, EXIT_COMMAND_FAILED, EXIT_DENIED, EXIT_UNANSWERED,
+};
+
+/// One thing asked for on the command line.
+struct Want {
+    kind: &'static str,
+    /// The attribute, path or domain; for a host command the line it is
+    /// reported under, which is also how the operator sees it.
+    name: String,
+    /// The host command itself, empty for every other kind.
+    argv: Vec<String>,
+}
 
 fn say(msg: impl AsRef<str>) {
     eprintln!("custody-request: {}", msg.as_ref());
@@ -30,12 +44,14 @@ pub fn usage() {
 Usage: custody-request <nixpkgs-attr>... [--reason TEXT]
        custody-request --mount <host-path|name>... [--reason TEXT]
        custody-request --domain <name>... [--reason TEXT]
+       custody-request [--reason TEXT] --exec <command> [<arg>...]
 
 Ask the operator of this sandbox to add a package to the toolbox, which is
 the shared profile on this jail's PATH, to attach a host directory to this
-jail, or to let this jail reach a domain its network filter blocks. Several
-asks in one call reach the operator together, each answered on its own.
-Blocks until every one is answered.
+jail, to let this jail reach a domain its network filter blocks, or to run
+one command on the host and hand back what it printed. Several asks in one
+call reach the operator together, each answered on its own. Blocks until
+every one is answered.
 
   --mount PATH    ask for a host path instead of a package (repeatable). PATH
                   is a best guess: the operator can mount a different path
@@ -47,27 +63,41 @@ Blocks until every one is answered.
   --domain NAME   ask for a blocked domain instead of a package (repeatable).
                   A blocked name resolves to 0.0.0.0 or fails to connect.
                   Fails at once, exit 1, when this jail has no network filter
+  --exec COMMAND [ARG...]
+                  ask for one command to be run on the host, outside this
+                  sandbox. Everything after --exec is the command, so every
+                  other option goes before it. It runs without a shell, as
+                  exactly these arguments, in the host directory this jail
+                  was launched from, with no input. The operator is shown
+                  the command as written. Its stdout and stderr are printed
+                  here on stdout and stderr once it has finished. Fails at
+                  once, exit 1, unless the operator launched this jail with
+                  --allow-host-exec
   --reason TEXT   why it is needed; the operator sees this
   --socket PATH   broker socket (default: {sock}, or ${env})
 
-Exit status: 0 approved, {denied} denied, {unanswered} nobody answered.
+Exit status: 0 approved, {denied} denied, {unanswered} nobody answered, {failed} a host
+command was approved and run and did not exit 0 (its own status is printed).
 
 Only bare nixpkgs attribute names are accepted - `ripgrep`, `python3Packages.black`.
 Flake references are refused: choosing a flake to fetch is the operator's call.
 Mount paths must be absolute; a mount argument without a slash is a name.
 Domains are plain host names such as
 registry.npmjs.org: no wildcard, no IP address, no trailing dot.
+A host command may not contain control characters, a newline included.
 ",
         sock = proto::JAIL_SOCKET_PATH,
         env = proto::SOCKET_ENV,
         denied = EXIT_DENIED,
         unanswered = EXIT_UNANSWERED,
+        failed = EXIT_COMMAND_FAILED,
     );
 }
 
 pub fn run(args: &[String]) -> Result<()> {
-    // (kind, name) pairs in command-line order.
-    let mut wants: Vec<(&str, String)> = Vec::new();
+    // In command-line order.
+    let mut wants: Vec<Want> = Vec::new();
+    let want = |kind: &'static str, name: &str| Want { kind, name: name.to_string(), argv: Vec::new() };
     let mut reason = String::new();
     let mut socket: Option<PathBuf> = None;
 
@@ -95,19 +125,29 @@ pub fn run(args: &[String]) -> Result<()> {
             "--mount" => {
                 i += 1;
                 match args.get(i) {
-                    Some(v) => wants.push((proto::KIND_MOUNT, v.clone())),
+                    Some(v) => wants.push(want(proto::KIND_MOUNT, v)),
                     None => return usage_err("--mount needs a host path"),
                 }
             }
             "--domain" => {
                 i += 1;
                 match args.get(i) {
-                    Some(v) => wants.push((proto::KIND_DOMAIN, v.clone())),
+                    Some(v) => wants.push(want(proto::KIND_DOMAIN, v)),
                     None => return usage_err("--domain needs a domain name"),
                 }
             }
+            // The rest of the line is the command, options of its own
+            // included.
+            "--exec" => {
+                let argv = args[i + 1..].to_vec();
+                if argv.is_empty() {
+                    return usage_err("--exec needs a command");
+                }
+                wants.push(Want { kind: proto::KIND_EXEC, name: proto::quote_argv(&argv), argv });
+                break;
+            }
             a if a.starts_with('-') => return usage_err(format!("unknown option: {a}")),
-            a => wants.push((proto::KIND_PACKAGE, a.to_string())),
+            a => wants.push(want(proto::KIND_PACKAGE, a)),
         }
         i += 1;
     }
@@ -115,16 +155,18 @@ pub fn run(args: &[String]) -> Result<()> {
     if wants.is_empty() {
         usage();
         return usage_err(
-            "name at least one nixpkgs attribute, --mount a host path or --domain a name",
+            "name at least one nixpkgs attribute, --mount a host path, --domain a name \
+             or --exec a command",
         );
     }
-    for (kind, name) in wants.iter_mut() {
-        match *kind {
-            proto::KIND_MOUNT => proto::validate_mount_ask(name)?,
+    for w in wants.iter_mut() {
+        match w.kind {
+            proto::KIND_MOUNT => proto::validate_mount_ask(&w.name)?,
             // Sent in the normalized form, so the operator approves exactly
             // the name the whitelist will hold.
-            proto::KIND_DOMAIN => *name = proto::validate_domain(name)?,
-            _ => proto::validate_attr(name)?,
+            proto::KIND_DOMAIN => w.name = proto::validate_domain(&w.name)?,
+            proto::KIND_EXEC => proto::validate_exec_argv(&w.argv)?,
+            _ => proto::validate_attr(&w.name)?,
         }
     }
     proto::validate_reason(&reason)?;
@@ -155,10 +197,11 @@ pub fn run(args: &[String]) -> Result<()> {
         }
     };
     let mut waiting: Vec<(&str, BufReader<UnixStream>)> = Vec::new();
-    for (kind, name) in &wants {
+    for w in &wants {
+        let name = &w.name;
         // The first reply is read here, before the next request goes out, so
         // the broker numbers the requests in command-line order.
-        let mut reader = match ask(&socket, kind, name, &reason) {
+        let mut reader = match ask(&socket, w, &reason) {
             Ok(r) => r,
             Err(e) => {
                 note(e);
@@ -197,7 +240,7 @@ pub fn run(args: &[String]) -> Result<()> {
 /// Connects and sends one request. The returned reader is the connection:
 /// the broker drops a request whose client hangs up, so it has to stay open
 /// until the answer was read from it.
-fn ask(socket: &PathBuf, kind: &str, attr: &str, reason: &str) -> Result<BufReader<UnixStream>> {
+fn ask(socket: &PathBuf, want: &Want, reason: &str) -> Result<BufReader<UnixStream>> {
     let mut stream = match UnixStream::connect(socket) {
         Ok(s) => s,
         Err(e) => {
@@ -210,20 +253,23 @@ fn ask(socket: &PathBuf, kind: &str, attr: &str, reason: &str) -> Result<BufRead
     };
     // `attr` carries the path of a mount request and the name of a domain
     // request as well: one field, one queue, one set of hook arguments on the
-    // host side.
-    let msg = json::Obj::new()
-        .str("op", "request")
-        .str("kind", kind)
-        .str("attr", attr)
-        .str("reason", reason)
-        .finish();
+    // host side. A host command travels as its argument vector instead, and
+    // the broker derives the shown form from that itself.
+    let msg = json::Obj::new().str("op", "request").str("kind", want.kind);
+    let msg = if want.kind == proto::KIND_EXEC {
+        msg.raw("argv", &json::str_array(&want.argv))
+    } else {
+        msg.str("attr", &want.name)
+    };
+    let msg = msg.str("reason", reason).finish();
     proto::write_message(&mut stream, &msg)?;
     Ok(BufReader::new(stream))
 }
 
 /// Reads one broker message about `attr` and reports it. `Ok(true)` is an
-/// approval, `Ok(false)` the acknowledgement that the request is queued, and
-/// every other final answer is the error carrying its exit status.
+/// approval, `Ok(false)` the acknowledgement that the request is queued or a
+/// piece of a host command's output, and every other final answer is the
+/// error carrying its exit status.
 fn step(attr: &str, reader: &mut BufReader<UnixStream>) -> Result<bool> {
     // No read timeout: the broker owns the deadline and always answers, and a
     // client-side one would only ever fire early and leave the operator
@@ -249,7 +295,25 @@ fn step(attr: &str, reader: &mut BufReader<UnixStream>) -> Result<bool> {
             ));
             Ok(false)
         }
+        // What the host command wrote, on the stream it wrote it to.
+        proto::STATUS_OUTPUT => {
+            let data = msg.str_field("data").as_bytes();
+            let _ = match msg.str_field("stream") {
+                "stderr" => std::io::stderr().write_all(data),
+                _ => std::io::stdout().write_all(data).and_then(|_| std::io::stdout().flush()),
+            };
+            Ok(false)
+        }
         proto::STATUS_OK => {
+            let result = msg.str_field("result");
+            if !result.is_empty() {
+                let line = format!("{attr}: ran on the host, {result}");
+                if msg.str_field("exit") != "0" {
+                    return Err(Error { msg: line, code: EXIT_COMMAND_FAILED });
+                }
+                say(line);
+                return Ok(true);
+            }
             let commands = msg.str_field("commands");
             let guest = msg.str_field("guest");
             let host = msg.str_field("host");
