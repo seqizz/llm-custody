@@ -70,5 +70,8 @@ print_card() {
   [ "$tb_count" -gt 0 ] && card_row toolbox "$tb_count command(s) from $TOOLBOX_DIR"
   [ -n "$extras" ] && card_row flags "${extras# }"
   card_row state "$STATE_DIR"
+  if [ "$PTY_PROXY" = "1" ]; then
+    card_row info "$CARD_KEY shows or hides this card during the session"
+  fi
   printf '%s└─%s\n' "$C_DIM" "$C_RESET" >&2
 }

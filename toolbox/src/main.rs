@@ -22,6 +22,7 @@ mod nix;
 mod packages;
 mod paths;
 mod proto;
+mod ptyproxy;
 mod request;
 mod session;
 mod toolbox;
@@ -52,6 +53,8 @@ Usage: llm-custody [--dir PATH] [--pid PID] [--pause] <command> [ARG...]
   toolbox ...       the package profile every jail sees on its PATH
   lease ...         how long an added package survives without being used
   serve             the per-jail request broker, started by the runner
+  pty-proxy         the pty between a jailed tool and this terminal, started
+                    by the runner
 
 Options:
   --dir PATH   toolbox profile to act on (toolbox, lease, request, serve,
@@ -143,6 +146,7 @@ fn help_for(topic: Option<&str>) -> Result<()> {
         Some("domain") => domain::usage(),
         Some("session") => usage_session(),
         Some("info") => info::usage(),
+        Some("pty-proxy") => ptyproxy::usage(),
         Some("request") => brokerctl::usage(),
         Some("toolbox") => packages::usage_toolbox(),
         Some("lease") => packages::usage_lease(),
@@ -306,6 +310,16 @@ fn run(g: Global) -> Result<()> {
         "request" => brokerctl::cmd_request(&g, &rest),
         "toolbox" => packages::cmd_toolbox(&g, &rest),
         "lease" => packages::cmd_lease(&g, &rest),
+        "pty-proxy" => {
+            // Only what precedes `--` is this command's own: the rest is
+            // the tool's command line, where --help belongs to the tool.
+            let own = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
+            if wants_help(&rest[..own]) {
+                ptyproxy::usage();
+                return Ok(());
+            }
+            ptyproxy::run(&rest)
+        }
         "serve" => {
             if wants_help(&rest) {
                 broker::usage();

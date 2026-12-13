@@ -108,6 +108,14 @@ pkgs.writeShellApplication {
     TOOL_ARGS=()
     PWD_MODE="limited"
     SELFTEST=0
+    # The pty proxy around the tool, on unless LLMCUSTODY_PTY_PROXY=0.
+    # PTY_PROXY_ARGS is filled right before the tool is launched; the
+    # selftest probe runs through the proxy with no card to show.
+    PTY_PROXY="''${LLMCUSTODY_PTY_PROXY:-1}"
+    PTY_PROXY_ARGS=()
+    # The key that shows or hides the session card, checked once the
+    # arguments are parsed.
+    CARD_KEY="''${LLMCUSTODY_CARD_KEY:-F3}"
     MERGE_CONFIG=0
     MERGE_CONFIG_SRC=""
     RESUME_MODE=""
@@ -302,6 +310,16 @@ pkgs.writeShellApplication {
                             Default for --toolbox-dir
       LLMCUSTODY_MCPCTL     The mcpctl binary for --mcp-profile (default:
                              mcpctl from PATH)
+      LLMCUSTODY_PTY_PROXY  0 runs the tool on this terminal directly, with no
+                             pty proxy in between and no session card over
+                             the tool
+      LLMCUSTODY_CARD_KEY   The key that shows or hides the session card during
+                             the session, F1 to F12 (default: F3). The tool
+                             never receives it
+      LLMCUSTODY_PTY_PIN    0 keeps the session card off the tool's screen
+                             until that key is pressed; otherwise it is there from
+                             the start of a tool that takes the alternate
+                             screen, until the first Enter
       LLMCUSTODY_USERVAR    1/0 forces the WezTerm user-var emission that is
                              otherwise only done when WezTerm is detected
       TMPDIR                Default for --tmpdir
@@ -457,6 +475,15 @@ pkgs.writeShellApplication {
     done
     if [ "$DRYRUN" = "1" ] && [ "$SELFTEST" = "1" ]; then
       die "--dry-run and --selftest are mutually exclusive (--selftest really runs the sandbox)"
+    fi
+
+    # Function keys only: one sequence on every keyboard layout, and no
+    # text a tool would miss. The proxy matches the name it is given, so a
+    # value it cannot match is refused here, where the message names the
+    # variable.
+    CARD_KEY="''${CARD_KEY^^}"
+    if [[ ! "$CARD_KEY" =~ ^F([1-9]|1[0-2])$ ]]; then
+      die "LLMCUSTODY_CARD_KEY must be one of F1 to F12, got: $CARD_KEY"
     fi
 
     # Jail-private tool state, fully separate from the host tool's own
@@ -1164,6 +1191,12 @@ pkgs.writeShellApplication {
     # Without a terminal there is nothing to resize and no foreground to
     # take, so a plain call does.
     #
+    # With PTY_PROXY=1 and a terminal on stdout as well, the leader is the
+    # pty proxy (toolbox/src/ptyproxy.rs) in place of timeout: it keeps the
+    # same cwd and forwards the exit status the same way, and runs the jail
+    # on a pty of its own so that the session card can stay in a corner
+    # of the tool's screen. PTY_PROXY_ARGS names what it shows.
+    #
     # With resource limits, SCOPE_PREFIX (systemd-run --scope) comes first.
     # It execs the rest in place after creating the scope, so the process
     # that becomes the group leader is still timeout, with the same pid and
@@ -1175,7 +1208,11 @@ pkgs.writeShellApplication {
       mapfile -t ns < <(holder_ns_args)
       if [ -t 0 ]; then
         set -m
-        "''${SCOPE_PREFIX[@]+"''${SCOPE_PREFIX[@]}"}" timeout --foreground 0 nsenter "''${ns[@]}" "$@" || status=$?
+        if [ "$PTY_PROXY" = "1" ] && [ -t 1 ]; then
+          "''${SCOPE_PREFIX[@]+"''${SCOPE_PREFIX[@]}"}" ${custodyCli} pty-proxy "''${PTY_PROXY_ARGS[@]+"''${PTY_PROXY_ARGS[@]}"}" -- nsenter "''${ns[@]}" "$@" || status=$?
+        else
+          "''${SCOPE_PREFIX[@]+"''${SCOPE_PREFIX[@]}"}" timeout --foreground 0 nsenter "''${ns[@]}" "$@" || status=$?
+        fi
         set +m
         return "$status"
       fi
@@ -2235,6 +2272,20 @@ pkgs.writeShellApplication {
     fi
 
     [ "$VERBOSITY" -ge 1 ] && print_card
+
+    # The same card, kept for the pty proxy to paint into the corner of the
+    # tool's screen, with the two counts that change during the session read
+    # fresh under it.
+    if [ "$PTY_PROXY" = "1" ]; then
+      print_card 2>"$RUNDIR/card"
+      PTY_PROXY_ARGS=(--key "$CARD_KEY" --card "$RUNDIR/card" --status "unsynced=$RUNDIR/dirty")
+      if [ -n "$BROKER_DIR" ]; then
+        PTY_PROXY_ARGS+=(--status "requests=$BROKER_DIR/pending")
+      fi
+      if [ "''${LLMCUSTODY_PTY_PIN:-1}" = "1" ]; then
+        PTY_PROXY_ARGS+=(--pinned)
+      fi
+    fi
 
     # The jailed tool takes the title over as soon as it starts, so the
     # marker also goes out as a user var a terminal config can keep in front

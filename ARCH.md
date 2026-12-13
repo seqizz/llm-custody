@@ -171,7 +171,10 @@ Environment: `LLMCUSTODY_PROFILE`, `LLMCUSTODY_STATE_DIR` and
 emission, `LLMCUSTODY_NOTIFY_HOOK` replaces the desktop notification sent
 when an agent starts waiting on a request (empty disables it, see below),
 `LLMCUSTODY_MCPCTL` names the mcpctl binary `--mcp-profile` uses (default:
-`mcpctl` from PATH), `NO_COLOR` disables coloured output, and `PAGER` is used for the `d` answer
+`mcpctl` from PATH), `LLMCUSTODY_CARD_KEY`, `LLMCUSTODY_PTY_PIN` and
+`LLMCUSTODY_PTY_PROXY` control the session card shown over the running tool
+(see [The session card over the tool](#the-session-card-over-the-tool)),
+`NO_COLOR` disables coloured output, and `PAGER` is used for the `d` answer
 at the sync prompt.
 
 Shell completions for bash, zsh and fish ship in the package under
@@ -1271,6 +1274,61 @@ pid 48213  pi  /home/user/devel/llm-custody
     mount  /tmp/tmp.T4dWf4vSKz/mount
 ```
 
+## The session card over the tool
+
+The card printed before launch is gone as soon as a fullscreen tool paints.
+On a terminal the runner therefore starts the tool through `llm-custody
+pty-proxy`: the tool gets a pty of its own, and every byte between it and
+your terminal passes through the proxy. That is what lets the card stay
+visible without the tool knowing about it.
+
+- A tool that switches to the alternate screen (a fullscreen renderer) has
+  the card painted into its top right corner from the start: the same card
+  as before launch, plus the live `unsynced` and `requests` counts and the
+  line `This card will hide itself on your first Enter`.
+- The card takes no input. Your first Enter goes to the tool as usual and
+  hides the card; the tool is then made to repaint what was under it.
+- F3 shows the card again, on the main screen too, or hides it. The tool
+  never receives that key. It goes away on the next Enter again.
+- The card slides in from the right edge and back out to it, in about a
+  tenth of a second.
+- A tool that stays on the main screen gets no card by itself, because
+  every scroll would carry a copy of it into your scrollback. F3 still
+  works there.
+
+| Variable | Effect |
+|----------|--------|
+| `LLMCUSTODY_CARD_KEY` | The key, `F1` to `F12`, default `F3`. Anything else is refused at launch. Function keys only: they are the same sequence on every keyboard layout |
+| `LLMCUSTODY_PTY_PIN=0` | The card is not shown until the key is pressed |
+| `LLMCUSTODY_PTY_PROXY=0` | No proxy: the tool runs on your terminal directly, as it did before the proxy existed, and there is no card during the session |
+
+The proxy emulates nothing. It follows the tool's output only far enough to
+know whether the alternate screen is active and whether the output stopped
+between two escape sequences, which is the only moment the card is painted
+(with the cursor saved and restored around it). It is repainted after every
+chunk of tool output and every two seconds, so a tool redraw over that
+corner shows only briefly. What the card covered is not known to the proxy:
+hiding it blanks the cells and resizes the tool's pty by one row and back,
+which a tool sees as two window-size changes and answers with a repaint.
+For the same reason the cells the card slides out of stay blank until that
+repaint.
+
+Nothing here is specific to one terminal: the card is plain cursor
+positioning and colour sequences. Seen working in WezTerm, uxterm and
+Alacritty.
+
+Limits worth knowing:
+
+- The card covers whatever the tool draws in that corner while it is shown,
+  and a line wider than the terminal is cut.
+- A paste that contains a newline counts as an Enter.
+- The cursor save slot of the terminal is shared with the tool. A tool that
+  saves the cursor, prints, and restores it later can find it moved.
+- If the proxy is killed with SIGKILL the terminal stays in raw mode;
+  `stty sane` puts it back.
+- With stdin or stdout not a terminal (a piped `-p` run) there is no proxy
+  and nothing changes.
+
 ## What's isolated
 
 **Filesystem.** The sandbox has its own mount namespace; only explicitly
@@ -1312,19 +1370,23 @@ bound paths are visible inside it:
   copied or overlaid one (modes `limited`, `nogit`, `overlay`) is reviewed
   on the way back out - see [Syncing changes back](#syncing-changes-back)
 
-The sandboxed tool keeps the controlling terminal (no bwrap
-`--new-session`): a process detached from it never receives SIGWINCH, so
+The sandboxed tool always has a controlling terminal (no bwrap
+`--new-session`): a process without one never receives SIGWINCH, so
 pi/claude would keep painting at the launch width after a pane resize or a
-split and the redraw lands as garbage. The input injection that flag guards
+split and the redraw lands as garbage. With the pty proxy that terminal is
+the inner pty the proxy created, and the proxy copies every size change of
+your terminal onto it. The input injection that flag guards
 against is closed by the seccomp denylist instead, which refuses
 `ioctl(TIOCSTI)` and `ioctl(TIOCLINUX)` with EPERM (the alternative bwrap's
 own documentation names for this case; `--selftest` probes it). On a
 terminal the tool also runs in a process group of its own (job control in
 the runner), so a `kill(0)` from inside the jail cannot reach the runner's
 helpers (broker, dirty watcher, network) and SIGWINCH has one unambiguous
-foreground group to go to. That group's leader is a `timeout --foreground
-0` sitting in the host workspace, because terminal splits take a new
-pane's cwd from the foreground leader and bwrap itself sits at `/`.
+foreground group to go to. That group's leader is the pty proxy (or a
+`timeout --foreground 0` with `LLMCUSTODY_PTY_PROXY=0`) sitting in the host
+workspace, because terminal splits take a new pane's cwd from the
+foreground leader and bwrap itself sits at `/`. Behind the proxy the jail
+is additionally a session of its own on the inner pty.
 
 The sandboxed process runs without any capability (bwrap
 `--cap-drop ALL`), so it cannot create bind mounts or remount

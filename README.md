@@ -20,6 +20,10 @@ does the same inside QEMU microVMs for more tools.
   you allow.
 - Packages, host directories and domains can be added to a running session,
   either by you or on request from the agent (which you approve or deny).
+- The session card (workspace mode, network filter, mounts, unsynced
+  changes, waiting requests) stays in the top right corner of a fullscreen
+  tool until your first Enter. F3 shows or hides it at any time;
+  `LLMCUSTODY_CARD_KEY` picks another function key.
 
 ## Requirements
 
