@@ -22,6 +22,12 @@ MODE=prompt
 # reset at the copy prompt: at exit the copy is deleted right after, so
 # declining the sync already discards, and there is nothing left to reset.
 LIVE=0
+# --only: one answer for every copy in the manifest instead of the prompt's
+# choice (sync, reset or discard), for a caller that already asked which
+# (mount-ctl's per-tree verbs). --yes: the second confirmation reset and
+# discard ask before deleting work is already given.
+ONLY=""
+YES=0
 MANIFEST=""
 EXCLUDES=()
 # --mask globs of the session, re-applied when a copy is reset from the host
@@ -71,8 +77,20 @@ while [ $# -gt 0 ]; do
     LIVE=1
     shift
     ;;
+  --only)
+    if [ $# -lt 2 ]; then
+      printf 'ERROR: --only needs sync, reset or discard\n' >&2
+      exit 2
+    fi
+    ONLY="$2"
+    shift 2
+    ;;
+  --yes)
+    YES=1
+    shift
+    ;;
   -h | --help)
-    printf 'Usage: llm-custody-sync-back [--prompt|--auto] [--live] [--exclude GLOB]... [--mask GLOB]... MANIFEST\n'
+    printf 'Usage: llm-custody-sync-back [--prompt|--auto] [--live] [--exclude GLOB]... [--mask GLOB]... [--only ACTION] [--yes] MANIFEST\n'
     printf '  --prompt       review each changed tree and confirm (default)\n'
     printf '  --auto         sync copies without asking; overlays are never\n'
     printf '                 synced unattended (they exist to be reviewed first);\n'
@@ -84,6 +102,10 @@ while [ $# -gt 0 ]; do
     printf '                 copy to the current host tree)\n'
     printf '  --exclude GLOB never sync paths matching GLOB (repeatable)\n'
     printf '  --mask GLOB    session --mask glob, re-applied on reset (repeatable)\n'
+    printf '  --only ACTION  sync, reset, discard or diff every tree, without asking\n'
+    printf '                 which; reset and discard need --live and only apply to\n'
+    printf '                 copies; diff only shows, it changes nothing\n'
+    printf '  --yes          skip the second confirmation of reset and discard\n'
     exit 0
     ;;
   -*)
@@ -108,6 +130,21 @@ if [ -z "$MANIFEST" ]; then
   printf 'ERROR: no sync manifest given\n' >&2
   exit 2
 fi
+case "$ONLY" in
+"" | sync | diff) ;;
+reset | discard)
+  # Both rewrite a copy the jail is still using; at exit the copy is
+  # deleted right after, which already discards.
+  if [ "$LIVE" != "1" ]; then
+    printf 'ERROR: --only %s needs --live\n' "$ONLY" >&2
+    exit 2
+  fi
+  ;;
+*)
+  printf 'ERROR: --only expects sync, reset, discard or diff, got: %s\n' "$ONLY" >&2
+  exit 2
+  ;;
+esac
 # No manifest means nothing in this run was isolated from the host tree
 # (every tree is ro or full): nothing to sync, not an error.
 [ -f "$MANIFEST" ] || exit 0
@@ -129,6 +166,216 @@ TTY_FD=0
 if { exec 4<>/dev/tty; } 2>/dev/null; then
   TTY_FD=4
 fi
+
+# The diff viewer: DIFF_VIEWER_DEFAULT is baked in by sync-back.nix (delta
+# unless the flake was overridden), LLMCUSTODY_DIFF_VIEWER replaces it for
+# one run, empty means none. A viewer gets uncoloured diff text and the
+# terminal as its stdout, so it can measure the width and run its own
+# pager; without one, git colours the diff and page() shows it.
+DIFF_VIEWER="${LLMCUSTODY_DIFF_VIEWER-${DIFF_VIEWER_DEFAULT:-}}"
+if [ -n "$DIFF_VIEWER" ] && ! command -v "${DIFF_VIEWER%% *}" >/dev/null 2>&1; then
+  DIFF_VIEWER=""
+fi
+
+# --color for a git diff that ends in view_diff.
+diff_color() {
+  if [ -n "$DIFF_VIEWER" ]; then printf -- '--no-color'; else printf -- '--color=always'; fi
+}
+
+# Show the diff on stdin. Like page(), the keys come from /dev/tty, which
+# the viewer's own pager opens itself.
+view_diff() {
+  if [ -z "$DIFF_VIEWER" ]; then
+    page
+    return 0
+  fi
+  # Unquoted on purpose, as $PAGER in page(): the setting carries flags.
+  # shellcheck disable=SC2086
+  if [ "$TTY_FD" = "4" ]; then
+    $DIFF_VIEWER >&4 2>&4 || true
+  else
+    $DIFF_VIEWER || true
+  fi
+}
+
+# git diff options for every diff shown here. The copy is agent-written,
+# and so are its .gitattributes: a diff=NAME attribute would run whatever
+# textconv or external diff the operator's own git config defines for NAME,
+# on the host, over agent content.
+DIFF_SAFE=(--no-textconv --no-ext-diff --ignore-submodules=all)
+
+# Per-file review of a copy against its last sync point. Read only: the
+# diff is staged into a throwaway index, never into the tracking index a
+# sync running in another pane may be using. Paths changed on the host
+# since that sync point as well carry a '!', and Nh shows the host side of
+# one: the host file against the sync-point version.
+review_copy() {
+  local copy="$1" track="$2" host="$3" label="$4"
+  local idx tmp ans n i side path st add del cur base hostfile flag count=0 hostcount=0
+  local -a paths=() stats=()
+  local -A plus=() minus=() hostchg=()
+  tmp=$(mktemp -d)
+  idx="$tmp/index"
+  cp -- "$track/index" "$idx" 2>/dev/null || true
+  # Tracking-dir git with the copy as work tree, as everywhere in here;
+  # GIT_INDEX_FILE keeps the staging out of the real index.
+  local -a G=(env GIT_DIR="$track" GIT_WORK_TREE="$copy" GIT_INDEX_FILE="$idx" git)
+  "${G[@]}" "${GIT_IDENT[@]}" add -A >/dev/null 2>&1 || true
+  while IFS= read -r -d "" st && IFS= read -r -d "" path; do
+    paths+=("$path")
+    stats+=("$st")
+  done < <("${G[@]}" diff --cached --name-status -z --no-renames "${DIFF_SAFE[@]}" HEAD 2>/dev/null || true)
+  while IFS=$'\t' read -r -d "" add del path; do
+    plus["$path"]="$add"
+    minus["$path"]="$del"
+  done < <("${G[@]}" diff --cached --numstat -z --no-renames "${DIFF_SAFE[@]}" HEAD 2>/dev/null || true)
+  count=${#paths[@]}
+  if [ "$count" -eq 0 ]; then
+    printf 'llm-custody: %s has no changes since the last sync\n' "$label" >&2
+    rm -rf -- "$tmp"
+    return 0
+  fi
+  for path in "${paths[@]}"; do
+    cur=$(tree_blob "$copy" "$track" "$path" "$host/$path")
+    if host_conflict "$copy" "$track" "$host" "$path" "$cur"; then
+      hostchg["$path"]=1
+      hostcount=$((hostcount + 1))
+    fi
+  done
+  while true; do
+    printf 'llm-custody: diff of %s (%s changed' "$label" "$count" >&2
+    [ "$hostcount" -eq 0 ] || printf ', %s also changed on the host' "$hostcount" >&2
+    printf ')\n' >&2
+    for i in "${!paths[@]}"; do
+      path="${paths[$i]}"
+      flag=" "
+      [ -z "${hostchg[$path]:-}" ] || flag="!"
+      add="${plus[$path]:-0}"
+      del="${minus[$path]:-0}"
+      # numstat prints - for binary content.
+      if [ "$add" = "-" ]; then n="binary"; else n="+$add -$del"; fi
+      printf '  %3s  %s%s  %s  %s%s\n' "$((i + 1))" "${stats[$i]}" "$flag" "$path" "$n" \
+        "$([ "$flag" = "!" ] && printf '   host changed since last sync')" >&2
+    done
+    printf '    a  everything, one pager' >&2
+    [ "$hostcount" -eq 0 ] || printf '      Nh  host side of N' >&2
+    printf '      q  back\n' >&2
+    ans=$(read_answer "llm-custody: diff> ")
+    case "$ans" in
+    "" | [qQ]) break ;;
+    [aA])
+      "${G[@]}" --no-pager diff --cached "$(diff_color)" --no-renames "${DIFF_SAFE[@]}" HEAD 2>/dev/null | view_diff
+      continue
+      ;;
+    esac
+    if ! [[ $ans =~ ^([0-9]+)([hH]?)$ ]]; then
+      printf 'llm-custody: answer a number, Nh, a or q\n' >&2
+      continue
+    fi
+    # 10#: a leading zero must not read as octal.
+    i=$((10#${BASH_REMATCH[1]}))
+    side="${BASH_REMATCH[2]}"
+    if [ "$i" -lt 1 ] || [ "$i" -gt "$count" ]; then
+      printf 'llm-custody: no entry %s\n' "$i" >&2
+      continue
+    fi
+    path="${paths[$((i - 1))]}"
+    if [ -z "$side" ]; then
+      "${G[@]}" --no-pager diff --cached "$(diff_color)" --no-renames "${DIFF_SAFE[@]}" HEAD -- "$path" 2>/dev/null | view_diff
+    elif [ -z "${hostchg[$path]:-}" ]; then
+      printf 'llm-custody: %s did not change on the host since the last sync\n' "$path" >&2
+    else
+      # The sync-point version in working-tree form, so the comparison with
+      # the host file is like for like.
+      base=/dev/null
+      if GIT_DIR="$track" git cat-file -e "HEAD:$path" 2>/dev/null; then
+        base="$tmp/base"
+        GIT_DIR="$track" GIT_WORK_TREE="$copy" git cat-file --filters "HEAD:$path" >"$base" 2>/dev/null || : >"$base"
+      fi
+      hostfile=/dev/null
+      [ ! -e "$host/$path" ] || hostfile="$host/$path"
+      git --no-pager diff --no-index "$(diff_color)" "${DIFF_SAFE[@]}" -- "$base" "$hostfile" 2>/dev/null | view_diff
+    fi
+  done
+  rm -rf -- "$tmp"
+}
+
+# The entries of an overlay upper layer, as STATUS<TAB>PATH lines: D for a
+# whiteout, A for a path the host lacks, M otherwise. Plain directories are
+# left out, as in the unsynced count: overlayfs materialises them just to
+# hold a changed file below.
+overlay_entries() {
+  local upper="$1" host="$2"
+  (
+    cd "$upper" || exit 0
+    shopt -s globstar dotglob nullglob
+    for e in **/*; do
+      if [ -d "$e" ] && [ ! -L "$e" ]; then continue; fi
+      if [ -c "$e" ] && [ "$(stat -c '%t:%T' "$e")" = "0:0" ]; then
+        printf 'D\t%s\n' "$e"
+      elif [ -e "$host/$e" ] || [ -L "$host/$e" ]; then
+        printf 'M\t%s\n' "$e"
+      else
+        printf 'A\t%s\n' "$e"
+      fi
+    done
+  ) 2>/dev/null || true
+}
+
+# The diff of one overlay entry: the host file against the upper layer's
+# version, /dev/null standing in for the side that does not exist.
+overlay_diff_one() {
+  local upper="$1" host="$2" st="$3" path="$4"
+  local a="$host/$path" b="$upper/$path"
+  case "$st" in
+  A) a=/dev/null ;;
+  D) b=/dev/null ;;
+  esac
+  git --no-pager diff --no-index "$(diff_color)" "${DIFF_SAFE[@]}" -- "$a" "$b" 2>/dev/null || true
+}
+
+# Per-file review of an overlay upper layer against the host tree. There is
+# no baseline, so there is no host-changed mark: the host file is the
+# lower layer, and what it holds now is what the diff compares with.
+review_overlay() {
+  local upper="$1" host="$2" label="$3" ans i st path count
+  local -a paths=() stats=()
+  while IFS=$'\t' read -r st path; do
+    stats+=("$st")
+    paths+=("$path")
+  done < <(overlay_entries "$upper" "$host")
+  count=${#paths[@]}
+  if [ "$count" -eq 0 ]; then
+    printf 'llm-custody: %s has no changes\n' "$label" >&2
+    return 0
+  fi
+  while true; do
+    printf 'llm-custody: diff of %s (%s changed, against the host tree as it is now)\n' "$label" "$count" >&2
+    for i in "${!paths[@]}"; do
+      printf '  %3s  %s  %s\n' "$((i + 1))" "${stats[$i]}" "${paths[$i]}" >&2
+    done
+    printf '    a  everything, one pager      q  back\n' >&2
+    ans=$(read_answer "llm-custody: diff> ")
+    case "$ans" in
+    "" | [qQ]) break ;;
+    [aA])
+      for i in "${!paths[@]}"; do
+        overlay_diff_one "$upper" "$host" "${stats[$i]}" "${paths[$i]}"
+      done | view_diff
+      ;;
+    *[!0-9]*) printf 'llm-custody: answer a number, a or q\n' >&2 ;;
+    *)
+      # 10#: a leading zero must not read as octal.
+      i=$((10#$ans))
+      if [ "$i" -lt 1 ] || [ "$i" -gt "$count" ]; then
+        printf 'llm-custody: no entry %s\n' "$i" >&2
+        continue
+      fi
+      overlay_diff_one "$upper" "$host" "${stats[$((i - 1))]}" "${paths[$((i - 1))]}" | view_diff
+      ;;
+    esac
+  done
+}
 
 # Globs are matched against the path relative to the tree root, the same
 # frame --mask uses. The matching is bash `case`, where '*' crosses '/' -
@@ -461,6 +708,7 @@ resolve_conflict() {
 # An empty answer is a no, as everywhere else.
 confirm_drop() {
   local ans
+  [ "$YES" = "0" ] || return 0
   ans=$(read_answer "llm-custody: $1? [y/N] ")
   case "$ans" in
   [yY] | [yY][eE][sS]) return 0 ;;
@@ -675,7 +923,7 @@ sync_tracked() {
   if [ -z "$changes" ]; then
     # Nothing to sync, but the host side may have moved since the copy was
     # made, and a reset is the only way to bring that into the jail.
-    if [ "$MODE" = "prompt" ] && [ "$LIVE" = "1" ]; then
+    if [ "$MODE" = "prompt" ] && [ "$LIVE" = "1" ] && [ -z "$ONLY" ]; then
       # Worded as an offer, not a yes/no question: a run of y answers meant
       # for the trees that do have changes must read as a skip here.
       [ "${#IGNORED_MODS[@]}" -eq 0 ] || what="tracked"
@@ -746,12 +994,7 @@ sync_tracked() {
         return 0
         ;;
       [dD])
-        # Staging into the *tracking* index is what makes new files show
-        # up in the diff at all; it is also harmless to leave behind,
-        # since a real sync re-runs `add -A` before committing its own
-        # sync point anyway.
-        GIT_DIR="$track" GIT_WORK_TREE="$copy" git "${GIT_IDENT[@]}" add -A >/dev/null 2>&1 || true
-        GIT_DIR="$track" GIT_WORK_TREE="$copy" git --no-pager diff --cached --ignore-submodules=all 2>/dev/null | page
+        review_copy "$copy" "$track" "$host" "$label"
         continue
         ;;
       *)
@@ -1063,6 +1306,12 @@ sync_ignored() {
 # lock lives in the tracking dir, which the sandbox never sees.
 sync_copy() {
   local copy="$1" track="$2" host="$3" label="$4" lockfd=""
+  # Read only, so it takes no lock: it would otherwise wait for a sync
+  # prompt left open in another pane.
+  if [ "$ONLY" = "diff" ]; then
+    review_copy "$copy" "$track" "$host" "$label"
+    return 0
+  fi
   if { exec {lockfd}>"$track/llm-custody-sync.lock"; } 2>/dev/null; then
     if ! flock -n "$lockfd" 2>/dev/null; then
       printf 'llm-custody: another sync of %s is open, waiting for it to finish\n' "$label" >&2
@@ -1072,8 +1321,22 @@ sync_copy() {
     lockfd=""
   fi
   ignored_scan "$copy" "$track" "$host" "$label"
-  sync_tracked "$copy" "$track" "$host" "$label"
-  sync_ignored "$copy" "$track" "$host" "$label"
+  case "$ONLY" in
+  reset | discard)
+    local changes
+    # --ignore-submodules=all: see sync_tracked.
+    changes=$(GIT_DIR="$track" GIT_WORK_TREE="$copy" git status --porcelain --ignore-submodules=all --untracked-files=all 2>/dev/null || true)
+    if [ "$ONLY" = "reset" ]; then
+      reset_copy "$copy" "$track" "$host" "$label" "$changes"
+    else
+      discard_copy "$copy" "$track" "$host" "$label" "$changes"
+    fi
+    ;;
+  *)
+    sync_tracked "$copy" "$track" "$host" "$label"
+    sync_ignored "$copy" "$track" "$host" "$label"
+    ;;
+  esac
   if [ -n "$lockfd" ]; then
     exec {lockfd}>&-
   fi
@@ -1150,14 +1413,17 @@ sync_overlay() {
     shopt -s globstar dotglob nullglob
     for entry in **/*; do printf '          %s\n' "$entry"; done
   ) 2>/dev/null | head -n 40 >&2 || true
-  ans=$(read_answer "llm-custody: sync them back to $host? [y/N] ")
-  case "$ans" in
-  [yY] | [yY][eE][sS]) ;;
-  *)
-    printf 'llm-custody: NOT syncing - %s changes stay in the sandbox runtime dir and are discarded\n' "$label" >&2
-    return 0
-    ;;
-  esac
+  while true; do
+    ans=$(read_answer "llm-custody: sync them back to $host? [y/N/d=diff] ")
+    case "$ans" in
+    [yY] | [yY][eE][sS]) break ;;
+    [dD]) review_overlay "$upper" "$host" "$label" ;;
+    *)
+      printf 'llm-custody: NOT syncing - %s changes stay in the sandbox runtime dir and are discarded\n' "$label" >&2
+      return 0
+      ;;
+    esac
+  done
   OVERLAY_APPLIED=0
   OVERLAY_SKIPPED=0
   sync_overlay_dir "$upper" "$host"
@@ -1187,7 +1453,11 @@ while IFS=$'\t' read -r type src track host label <&3; do
     fi
     ;;
   overlay)
-    if [ -d "$src" ]; then
+    if [ "$ONLY" = "diff" ]; then
+      [ ! -d "$src" ] || review_overlay "$src" "$host" "$label"
+    elif [ -n "$ONLY" ] && [ "$ONLY" != "sync" ]; then
+      printf 'llm-custody: %s is an overlay, its upper layer cannot be changed while mounted - no %s\n' "$label" "$ONLY" >&2
+    elif [ -d "$src" ]; then
       sync_overlay "$src" "$host" "$label"
     fi
     ;;

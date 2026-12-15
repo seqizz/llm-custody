@@ -5,9 +5,12 @@
 # log.sh - all plain files with no Nix interpolation; this only joins them
 # and bakes in the store path of the sync-back helper and the tools a
 # mid-session run started from an arbitrary shell cannot be assumed to have.
-{ pkgs }:
+{
+  pkgs,
+  diffViewer ? null,
+}:
 let
-  syncBack = pkgs.lib.getExe (import ./sync-back.nix { inherit pkgs; });
+  syncBack = pkgs.lib.getExe (import ./sync-back.nix { inherit pkgs diffViewer; });
 in
 pkgs.writeShellApplication {
   name = "llm-custody-mount-ctl";

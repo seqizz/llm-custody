@@ -4,7 +4,12 @@
 # baked into its PATH - a mid-session run started from an arbitrary shell
 # can't be assumed to have them. log.sh and jail-tree.sh come along for the
 # reset answer, which rebuilds a copy with the same helpers the launch used.
-{ pkgs }:
+{
+  pkgs,
+  # Command the per-file review shows diffs with (view_diff), null for git's
+  # own coloured diff through less. See diffViewer in flake.nix.
+  diffViewer ? null,
+}:
 pkgs.writeShellApplication {
   name = "llm-custody-sync-back";
   runtimeInputs = [
@@ -27,5 +32,10 @@ pkgs.writeShellApplication {
     pkgs.util-linux
   ];
   text =
-    builtins.readFile ./log.sh + builtins.readFile ./jail-tree.sh + builtins.readFile ./sync-back.sh;
+    ''
+      DIFF_VIEWER_DEFAULT=${pkgs.lib.escapeShellArg (if diffViewer == null then "" else diffViewer)}
+    ''
+    + builtins.readFile ./log.sh
+    + builtins.readFile ./jail-tree.sh
+    + builtins.readFile ./sync-back.sh;
 }

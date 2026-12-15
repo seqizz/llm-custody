@@ -29,16 +29,25 @@
           defaultArgs = {
             pi-coding-agent = llm-agents.packages.${system}.pi;
             claude-code = llm-agents.packages.${system}.claude-code;
+            # Command the sync review shows diffs with (lib/sync-back.sh
+            # view_diff): it gets uncoloured diff text on stdin and the
+            # terminal on stdout, so it measures the width and pages by
+            # itself. A plain string, flags allowed; null pages git's own
+            # coloured diff through less. LLMCUSTODY_DIFF_VIEWER still
+            # replaces it for one run.
+            diffViewer = pkgs.lib.getExe pkgs.delta;
           };
         in
         pkgs.lib.makeOverridable (
           # Named explicitly (rather than a bare `toolPackages:`) so an
           # `.override` typo fails at eval instead of silently doing nothing.
-          toolPackages@{ pi-coding-agent, claude-code }:
+          toolPackages@{ pi-coding-agent, claude-code, diffViewer }:
           let
-            launcherOut = import toolDef.launcherModule (toolPackages // { inherit pkgs; });
+            launcherOut = import toolDef.launcherModule (
+              builtins.removeAttrs toolPackages [ "diffViewer" ] // { inherit pkgs; }
+            );
             runner = import ./lib/mkBwrapRunner.nix {
-              inherit pkgs launcherOut;
+              inherit pkgs launcherOut diffViewer;
               name = toolName;
               toolDefaults = toolDef.defaults;
             };

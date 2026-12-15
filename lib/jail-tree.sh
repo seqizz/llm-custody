@@ -202,3 +202,89 @@ jail_ignored_baseline() {
   rm -f -- "$dir/ignored.list.new" "$dir/ignored.list" "$dir/stamp"
   warn "could not list the gitignored files of $worktree, changes to them will not sync back"
 }
+
+# Repo facts of a tree root $1, for naming it in the jail: JAIL_REPO_COMMON
+# (canonical common dir), JAIL_REPO_NAME (the main checkout's directory
+# name, or a bare repo's minus .git) and JAIL_REPO_WT (a worktree's own
+# directory name, empty for the main checkout). Fails for a tree that is no
+# repo root, and for a submodule checkout, whose .git names the
+# superproject's modules dir.
+jail_repo_of() {
+  local dir="$1" common gd
+  JAIL_REPO_COMMON=""
+  JAIL_REPO_NAME=""
+  JAIL_REPO_WT=""
+  if [ -d "$dir/.git" ]; then
+    common=$(readlink -f -- "$dir/.git")
+    JAIL_REPO_NAME=$(basename -- "$(readlink -f -- "$dir")")
+  elif [ -f "$dir/.git" ]; then
+    command -v git >/dev/null 2>&1 || return 1
+    gd=$(git -C "$dir" rev-parse --path-format=absolute --git-dir 2>/dev/null) || return 1
+    common=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+    [ "$(dirname -- "$gd")" = "$common/worktrees" ] || return 1
+    common=$(readlink -f -- "$common")
+    JAIL_REPO_WT=$(basename -- "$(readlink -f -- "$dir")")
+    if [ "$(basename -- "$common")" = ".git" ]; then
+      JAIL_REPO_NAME=$(basename -- "$(dirname -- "$common")")
+    else
+      JAIL_REPO_NAME=$(basename -- "$common" .git)
+    fi
+  else
+    return 1
+  fi
+  JAIL_REPO_COMMON="$common"
+}
+
+# The derived name of an extra mount of host tree $1, used when neither a
+# guest path nor a name was given: a worktree as REPO-worktree-WT, the main
+# checkout of the repo the launch directory is a worktree of ($2, that
+# repo's common dir) as REPO-main, since the launch directory already holds
+# the plain repo name, and anything else by its directory name.
+jail_mount_name() {
+  local host="$1" pwd_common="${2:-}"
+  if [ -d "$host" ] && jail_repo_of "$host"; then
+    if [ -n "$JAIL_REPO_WT" ]; then
+      printf '%s-worktree-%s' "$JAIL_REPO_NAME" "$JAIL_REPO_WT"
+      return 0
+    fi
+    if [ -n "$pwd_common" ] && [ "$JAIL_REPO_COMMON" = "$pwd_common" ]; then
+      printf '%s-main' "$JAIL_REPO_NAME"
+      return 0
+    fi
+  fi
+  basename -- "$host"
+}
+
+# One key of a key=value record (the mount controller's records under
+# RUNDIR/mounts), empty when the key or the file is missing.
+record_get() {
+  local file="$1" key="$2" line
+  [ -r "$file" ] || return 0
+  while IFS= read -r line; do
+    case "$line" in
+    "$key="*)
+      printf '%s' "${line#"$key="}"
+      return 0
+      ;;
+    esac
+  done <"$file"
+}
+
+# core.hooksPath of the repo at tree $1, empty when unset. Only reads
+# config: nothing the jail wrote there is run by this.
+jail_hookspath() {
+  git -C "$1" config --get core.hooksPath 2>/dev/null || true
+}
+
+# Warn when core.hooksPath of a repo the jail could write to changed since
+# $2 was recorded. In-jail git is pinned by the wrapper, but a plain git run
+# on the host later honours whatever the jail wrote. $1 is the tree, $3 how
+# the warning names it.
+jail_hookspath_check() {
+  local host="$1" pre="$2" label="$3" post
+  post=$(jail_hookspath "$host")
+  [ "$post" != "$pre" ] || return 0
+  warn "core.hooksPath of $label ($host) changed during this run"
+  hint "(was: [${pre:-unset}], now: [${post:-unset}])"
+  hint "plain git run outside the jail on this repo will honor whatever it points to now - review before trusting it."
+}

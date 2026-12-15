@@ -455,6 +455,8 @@ fn dirty_count(rundir: &Path) -> u64 {
 /// One directory per attached tree, each holding the `record` the mount
 /// controller wrote. A directory without one is a mount being set up or one
 /// whose setup failed, and counting it would overstate what the jail sees.
+/// Names starting with `@` are records of trees the runner binds itself
+/// (`@pwd`, the launch directory), which are no attached mounts.
 fn mount_count(rundir: &Path) -> usize {
     let entries = match fs::read_dir(rundir.join("mounts")) {
         Ok(e) => e,
@@ -462,6 +464,7 @@ fn mount_count(rundir: &Path) -> usize {
     };
     entries
         .filter_map(|e| e.ok())
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('@'))
         .filter(|e| e.path().join("record").is_file())
         .count()
 }
@@ -683,6 +686,9 @@ mod tests {
         fs::create_dir_all(rundir.join("mounts/half")).unwrap();
         fs::write(rundir.join("mounts/foo/record"), "name=foo\nmode=ro\n").unwrap();
         fs::write(rundir.join("mounts/bar/record"), "name=bar\nmode=full\n").unwrap();
+        // The launch directory's record is no attached mount.
+        fs::create_dir_all(rundir.join("mounts/@pwd")).unwrap();
+        fs::write(rundir.join("mounts/@pwd/record"), "name=@pwd\npwd=1\nmode=limited\n").unwrap();
         fs::write(rundir.join("dirty"), "3\n").unwrap();
         fs::write(rundir.join("sync"), "#!/bin/sh\n").unwrap();
         let broker = dir.join("brokers").join(me().to_string());

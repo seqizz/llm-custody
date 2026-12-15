@@ -8,6 +8,8 @@
   name,
   toolDefaults,
   launcherOut,
+  # Diff viewer command of the sync review, see diffViewer in flake.nix.
+  diffViewer ? null,
 }:
 
 let
@@ -24,11 +26,11 @@ let
   # Sync-back (lib/sync-back.sh): one implementation for the exit trap and
   # for the mid-session $RUNDIR/sync command the operator can run from
   # another terminal.
-  syncBack = pkgs.lib.getExe (import ./sync-back.nix { inherit pkgs; });
+  syncBack = pkgs.lib.getExe (import ./sync-back.nix { inherit pkgs diffViewer; });
   # Mount controller (lib/mount-ctl.sh): every extra mount goes through it,
   # at launch and while the session runs ($RUNDIR/mount, `llm-custody mount`,
   # the broker's approval of an agent's mount request).
-  mountCtl = pkgs.lib.getExe (import ./mount-ctl.nix { inherit pkgs; });
+  mountCtl = pkgs.lib.getExe (import ./mount-ctl.nix { inherit pkgs diffViewer; });
   # Domain controller (lib/domain-ctl.sh): live changes to the network
   # whitelist ($RUNDIR/domain, `llm-custody domain`, the broker's approval of
   # an agent's domain request). Only wired up when the filter is on.
@@ -107,6 +109,7 @@ pkgs.writeShellApplication {
     ENV_PAIRS=()
     TOOL_ARGS=()
     PWD_MODE="limited"
+    PWD_NAME_ARG=""
     SELFTEST=0
     # The pty proxy around the tool, on unless LLMCUSTODY_PTY_PROXY=0.
     # PTY_PROXY_ARGS is filled right before the tool is launched; the
@@ -178,6 +181,14 @@ pkgs.writeShellApplication {
     # further down.
     ${builtins.readFile ./log.sh}
 
+    # Tree helpers (copy, mask deletion, mask matching, baseline repo, change
+    # tracking, repo naming) come from lib/jail-tree.sh, shared with the
+    # mount controller so a copy made at launch and one made mid-session are
+    # produced by the same code. Interpolated rather than sourced: the file
+    # is part of this script's text and shellcheck sees it as such. Early,
+    # because naming the launch directory already needs it.
+    ${builtins.readFile ./jail-tree.sh}
+
     usage() {
       cat <<'USAGE'
     Usage: llm-custody-${name} [options] [-- tool-args...]
@@ -196,6 +207,10 @@ pkgs.writeShellApplication {
                              paths instead of under /workspace (lets tools
                              like 'claude --resume' match sessions started
                              outside the sandbox)
+      --pwd-name NAME       Name of the launch directory in the jail
+                             (/workspace/NAME). Default: its directory name,
+                             or for a git worktree the repo's name, so every
+                             worktree of a repo shares one session history
       --tmpdir PATH         Directory to use for runtime data (default: ''${TMPDIR:-/tmp})
       --mount-MODE HOSTPATH[:GUESTPATH]
                              Extra mount (repeatable), MODE one of
@@ -360,6 +375,7 @@ pkgs.writeShellApplication {
                          need_arg "$@"; EXTRA_MOUNTS+=("$2:''${1#--mount-}"); shift 2 ;;
         --pwd-ro|--pwd-limited|--pwd-nogit|--pwd-overlay|--pwd-full)
                          PWD_MODE="''${1#--pwd-}"; shift ;;
+        --pwd-name)      need_arg "$@"; PWD_NAME_ARG="$2"; shift 2 ;;
         --allow-domain)  need_arg "$@"; EXTRA_DOMAINS+=("$2"); shift 2 ;;
         --mcp-profile)   need_arg "$@"; MCP_NAMES+=("$2"); shift 2 ;;
         --env)           need_arg "$@"; ENV_PAIRS+=("$2"); shift 2 ;;
@@ -457,6 +473,29 @@ pkgs.writeShellApplication {
     WORKSPACE_ROOT="/workspace"
     WORKSPACE_HOST="$(pwd)"
     WORKSPACE_NAME=$(basename -- "$WORKSPACE_HOST")
+    # A git worktree is named after its repo: the tool keys its sessions and
+    # memory by the jail-side cwd, so every worktree of a repo (and its main
+    # checkout) then shares one history, and --resume finds a session started
+    # in a sibling worktree. Its common dir also names the main checkout
+    # REPO-main when that is mounted as well (jail_mount_name).
+    PWD_REPO_COMMON=""
+    PWD_REPO_NAME=""
+    if [ -f "$WORKSPACE_HOST/.git" ] && jail_repo_of "$WORKSPACE_HOST" && [ -n "$JAIL_REPO_WT" ]; then
+      PWD_REPO_COMMON="$JAIL_REPO_COMMON"
+      PWD_REPO_NAME="$JAIL_REPO_NAME"
+      WORKSPACE_NAME="$JAIL_REPO_NAME"
+    fi
+    # Where the git dock is in the jail. Set this early because the tool
+    # bootstrap already needs the launch directory's entry there (see
+    # PWD_WORKTREE).
+    GIT_DOCK_GUEST=/run/llmcustody-git
+    if [ -n "$PWD_NAME_ARG" ]; then
+      case "$PWD_NAME_ARG" in
+        .|..|*/*|-*) die "--pwd-name takes a plain directory name, got: $PWD_NAME_ARG" ;;
+      esac
+      [ "$SAME_PATH" != "1" ] || warn "--pwd-name is ignored with --same-path, which keeps the host path"
+      WORKSPACE_NAME="$PWD_NAME_ARG"
+    fi
     # pwd is / (basename "/" is "/"): no name to nest under, so fall back to
     # the bare root.
     case "$WORKSPACE_NAME" in
@@ -625,7 +664,21 @@ pkgs.writeShellApplication {
     # cleanup fires before GIT_SAFETY is otherwise touched.
     GIT_SAFETY=0
     PRE_HOOKSPATH=""
-    if [ "$DRYRUN" != "1" ] && [ -d "$WORKSPACE_HOST/.git" ] && command -v git >/dev/null 2>&1; then
+    # A worktree bound directly: its .git is a file naming the main repo's
+    # common dir by host path. The mount controller binds that dir under
+    # the git dock and the runner shadows the .git file (attach-git below).
+    #
+    # Its entry is named after the repo, not after the launch directory's
+    # record: git derives the main worktree's path from where the common
+    # dir is, and tools key per-repo state by that path (claude: its auto
+    # memory), so the entry name must differ between repos.
+    PWD_WORKTREE=0
+    if [ "$PWD_DIRECT" = "1" ] && [ -n "$PWD_REPO_NAME" ]; then
+      PWD_WORKTREE=1
+    fi
+    # -e: in a worktree .git is a file, and both checks below work there
+    # too (hooksPath is read from the common dir's config).
+    if [ "$DRYRUN" != "1" ] && [ -e "$WORKSPACE_HOST/.git" ] && command -v git >/dev/null 2>&1; then
       GIT_SAFETY=1
       PRE_HOOKSPATH=$(git -C "$WORKSPACE_HOST" config --get core.hooksPath 2>/dev/null || true)
       # `stash create` only parks a dangling commit object (and prints its
@@ -899,6 +952,12 @@ pkgs.writeShellApplication {
       # sync-back is in the middle of.
       [ -n "$DIRTY_PID" ] && kill "$DIRTY_PID" 2>/dev/null || true
       rm -f "$RUNDIR/dirty.pid"
+      # A sandbox that died before its fixed mounts were attached leaves the
+      # attacher polling a mount table that is gone.
+      [ -n "''${FIXED_ATTACHER_PID:-}" ] && kill "$FIXED_ATTACHER_PID" 2>/dev/null || true
+      # Its log lives in $RUNDIR, which goes further down. Defined well after
+      # this trap is set, so a launch failing earlier has none to call.
+      if declare -F fixed_report >/dev/null; then fixed_report; fi
       collect_net_stats
       [ -n "$WATCH_PID" ] && kill "$WATCH_PID" 2>/dev/null || true
       # The pid file first: the domain controller restarts dnsmasq on every
@@ -1003,6 +1062,16 @@ pkgs.writeShellApplication {
         fi
       fi
 
+      # The launch directory is checked below (GIT_SAFETY); every extra
+      # mount that bound a repo read-write recorded its own value, and the
+      # records go with $RUNDIR.
+      for MOUNT_REC in "$RUNDIR"/mounts/*/record; do
+        [ -r "$MOUNT_REC" ] || continue
+        [ "$(record_get "$MOUNT_REC" hookscheck)" = "1" ] || continue
+        jail_hookspath_check "$(record_get "$MOUNT_REC" host)" \
+          "$(record_get "$MOUNT_REC" hookspath)" "mount $(record_get "$MOUNT_REC" guest)"
+      done
+
       rm -rf "$RUNDIR"
 
       if [ "$GIT_SAFETY" = "1" ]; then
@@ -1076,13 +1145,6 @@ pkgs.writeShellApplication {
       printf 'overlay\t%s\t-\t%s\t%s\n' "$RUNDIR/workspace-upper" "$WORKSPACE_HOST" "overlay workspace" >> "$SYNC_MANIFEST"
     fi
 
-    # Tree helpers (copy, mask deletion, mask matching, baseline repo, change
-    # tracking) come from lib/jail-tree.sh, shared with the mount controller
-    # so a copy made at launch and one made mid-session are produced by the
-    # same code. Interpolated rather than sourced: the file is part of this
-    # script's text and shellcheck sees it as such.
-    ${builtins.readFile ./jail-tree.sh}
-
     # Mask the workspace where the sandbox sees the real tree
     # (--pwd-ro|overlay|full): there is no copy to delete from, so each
     # --mask match is
@@ -1113,7 +1175,8 @@ pkgs.writeShellApplication {
         fi
         BWRAP_ARGS+=(--ro-bind "$RUNDIR/masks/$MASK_INDEX" "$guestroot/$entry")
       done
-      if [ "$DRYRUN" != "1" ] && [ -d "$hostroot/.git" ]; then
+      # -e: a worktree's history is reachable through its common dir too.
+      if [ "$DRYRUN" != "1" ] && [ -e "$hostroot/.git" ]; then
         warn "$label is bound along with its .git, so masked content is still"
         hint "readable from history (git show HEAD:<path>). Only a copy (mode"
         hint "limited|nogit) removes it outright."
@@ -1149,7 +1212,8 @@ pkgs.writeShellApplication {
 
         jail_apply_masks "$WORKSPACE_COPY" "the workspace copy"
 
-        if [ "$PWD_MODE" = "limited" ] && [ -d "$WORKSPACE_HOST/.git" ]; then
+        # -e: a worktree's .git is a file, and its branch name carries over.
+        if [ "$PWD_MODE" = "limited" ] && [ -e "$WORKSPACE_HOST/.git" ]; then
           jail_init_repo "$WORKSPACE_COPY" "$WORKSPACE_HOST" "jail repo"
         elif [ "$PWD_MODE" = "limited" ]; then
           log "workspace is not a git repo - jail gets a plain copy"
@@ -1223,6 +1287,107 @@ pkgs.writeShellApplication {
         return "$status"
       fi
       "''${SCOPE_PREFIX[@]+"''${SCOPE_PREFIX[@]}"}" nsenter "''${ns[@]}" "$@"
+    }
+
+    # A path as /proc/PID/mountinfo writes it: space, tab, newline and
+    # backslash as octal escapes.
+    mountinfo_escape() {
+      local p="$1"
+      p="''${p//\\/\\134}"
+      p="''${p// /\\040}"
+      p="''${p//$'\t'/\\011}"
+      p="''${p//$'\n'/\\012}"
+      printf '%s' "$p"
+    }
+
+    # True once every fixed guest path is a mountpoint in the sandbox's
+    # mount table with its anchor as the source. The guest path alone is
+    # not proof: before bwrap's last pivot_root the sandbox still holds a
+    # copy of the host's mounts, and with --same-path one of those can sit
+    # at the very same path. The anchor's root field is the tail of its
+    # holder-side path, which lives under this run's unique $RUNDIR.
+    fixed_anchors_bound() {
+      local pid="$1" table i mp root want point found
+      table=$(nsenter_holder cat "/proc/$pid/mountinfo" 2>/dev/null) || return 1
+      for i in "''${!FIXED_GUESTS[@]}"; do
+        want=$(mountinfo_escape "''${FIXED_GUESTS[$i]}")
+        point=$(mountinfo_escape "''${FIXED_POINTS[$i]}")
+        found=0
+        while read -r _ _ _ root mp _; do
+          if [ "$mp" = "$want" ] && [ "$root" != "/" ] && [ "''${point%"$root"}" != "$point" ]; then
+            found=1
+            break
+          fi
+        done <<< "$table"
+        [ "$found" = "1" ] || return 1
+      done
+    }
+
+    # Background half of fixed_arm: wait for bwrap to report its sandbox
+    # pid and to bind every anchor, attach the trees through the mount
+    # controller, then write to the block fd so bwrap goes on to exec the
+    # tool. A tree that cannot be attached kills the sandbox (pid 1 of its
+    # pid namespace, so everything in it) before the tool ever runs, and
+    # fixed_report says why once run_jail returns.
+    fixed_attacher() {
+      local pid="" i
+      for i in $(seq 100); do
+        pid=$(grep -o '"child-pid": *[0-9]*' "$RUNDIR/fixed-info" 2>/dev/null | grep -o '[0-9]*$') || pid=""
+        [ -z "$pid" ] || break
+        sleep 0.1
+      done
+      if [ -z "$pid" ]; then
+        # No pid, nothing to kill. Releasing bwrap is still right: it
+        # either failed already, or starts with every fixed guest path an
+        # empty read-only anchor, which shows nothing it should not.
+        err "bwrap reported no sandbox pid, the fixed mounts were not attached"
+        : > "$RUNDIR/fixed-attach.failed"
+        printf x > "$RUNDIR/fixed-block"
+        return 1
+      fi
+      for i in $(seq 200); do
+        if fixed_anchors_bound "$pid"; then
+          if "$RUNDIR/mount" attach-fixed; then
+            printf x > "$RUNDIR/fixed-block"
+            return 0
+          fi
+          break
+        fi
+        sleep 0.05
+      done
+      [ "$i" -lt 200 ] || err "bwrap did not bind the fixed mount anchors within 10s"
+      : > "$RUNDIR/fixed-attach.failed"
+      kill -KILL "$pid" 2>/dev/null || true
+      return 1
+    }
+
+    # Fixed mounts (see the extra-mount loop) need bwrap to stop between its
+    # own mounts and the tool: it gets --info-fd for its sandbox pid and
+    # --block-fd, which bwrap reads after its mount setup and before the
+    # exec (measured on 0.13.1: the anchor binds are already in the
+    # sandbox's mount table while it waits). No fixed mount, no change to
+    # the launch.
+    fixed_arm() {
+      [ "''${#FIXED_GUESTS[@]}" -gt 0 ] || return 0
+      mkfifo "$RUNDIR/fixed-block"
+      # Read-write: a read-only open of a fifo blocks until a writer
+      # appears, and the attacher writes to this one only later.
+      exec {FIXED_BLOCK_FD}<>"$RUNDIR/fixed-block"
+      exec {FIXED_INFO_FD}>"$RUNDIR/fixed-info"
+      BWRAP_ARGS+=(--info-fd "$FIXED_INFO_FD" --block-fd "$FIXED_BLOCK_FD")
+      # Output to a log: the terminal belongs to the pty proxy by the time
+      # this runs.
+      fixed_attacher </dev/null >/dev/null 2>"$RUNDIR/fixed-attach.log" &
+      FIXED_ATTACHER_PID=$!
+    }
+
+    # From cleanup(): a sandbox fixed_attacher stopped exits like any failed
+    # tool, so the exit path is where the reason is told.
+    fixed_report() {
+      local line
+      [ -e "$RUNDIR/fixed-attach.failed" ] || return 0
+      err "a fixed mount could not be attached, the sandbox was stopped before the tool started"
+      while IFS= read -r line; do hint "$line"; done < "$RUNDIR/fixed-attach.log"
     }
 
     # Host preflight. Nothing here is NixOS-specific support (anything else
@@ -1582,7 +1747,12 @@ pkgs.writeShellApplication {
     DOCK_GUESTS+=(/mnt)
     DOCK_SRCS+=("$DOCK_ROOT/mnt")
     DOCK_SPEC+=(--bind "$DOCK_ROOT/mnt" /mnt --remount-ro /mnt)
-    [ "$DRYRUN" = "1" ] || mkdir -p "$DOCK_ROOT/mnt" "$DOCK_ROOT/fixed"
+    # The git dock: common dirs of worktrees bound directly, one per tree
+    # (the mount controller's git_attach). Kept out of DOCK_GUESTS, which
+    # are the places an operator mount can land.
+    GIT_DOCK_SRC="$DOCK_ROOT/git"
+    DOCK_SPEC+=(--bind "$GIT_DOCK_SRC" "$GIT_DOCK_GUEST" --remount-ro "$GIT_DOCK_GUEST")
+    [ "$DRYRUN" = "1" ] || mkdir -p "$DOCK_ROOT/mnt" "$DOCK_ROOT/fixed" "$GIT_DOCK_SRC"
 
     BWRAP_ARGS=(
       --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try
@@ -1653,10 +1823,21 @@ pkgs.writeShellApplication {
     # hooks dir lives in the discarded copy (it never syncs back, /.git/ is
     # excluded from tracking). Pin to an empty read-only dir anyway so hooks
     # the agent writes don't even fire inside the jail.
-    if [ "$PWD_DIRECT" = "1" ]; then
+    #
+    # A worktree's hooks live in the common dir, which the mount controller
+    # binds under the git dock with hooks/ read-only (attach-git below).
+    if [ "$PWD_WORKTREE" = "1" ]; then
+      HOOKS_GUEST="$GIT_DOCK_GUEST/$PWD_REPO_NAME/hooks"
+    elif [ "$PWD_DIRECT" = "1" ]; then
       HOOKS_GUEST="$WORKSPACE_GUEST/.git/hooks"
       if [ -d "$WORKSPACE_HOST/.git/hooks" ]; then
         BWRAP_ARGS+=(--ro-bind "$WORKSPACE_HOST/.git/hooks" "$HOOKS_GUEST")
+      fi
+      # A main checkout with worktrees, writable: their gitdir files name
+      # host paths the jail cannot see, so an in-jail `git worktree prune`
+      # (or gc's) would delete their admin dirs on the host.
+      if [ "$PWD_MODE" = "full" ] && [ -d "$WORKSPACE_HOST/.git/worktrees" ]; then
+        BWRAP_ARGS+=(--ro-bind "$WORKSPACE_HOST/.git/worktrees" "$WORKSPACE_GUEST/.git/worktrees")
       fi
     else
       mkdir -p "$RUNDIR/empty-hooks"
@@ -1762,7 +1943,10 @@ pkgs.writeShellApplication {
         warn "git resolves to $REAL_GIT_RESOLVED, not visible inside the jail (needs /nix/store or a bound /usr/bin) - skipping in-jail git hooks shadow"
       fi
       if [ -n "$REAL_GIT" ]; then
-        printf '#!%s\nexec "%s" -c core.hooksPath="%s" "$@"\n' \
+        # gc.auto=0: an automatic gc repacks, and in an overlaid .git every
+        # pack it rewrites is copied up into $RUNDIR. worktreePruneExpire:
+        # the other worktrees of a repo look stale from inside the jail.
+        printf '#!%s\nexec "%s" -c core.hooksPath="%s" -c gc.auto=0 -c gc.worktreePruneExpire=never "$@"\n' \
           "${pkgs.bash}/bin/sh" "$REAL_GIT" "$HOOKS_GUEST" \
           > "$JAIL_BIN_DIR/git"
         chmod +x "$JAIL_BIN_DIR/git"
@@ -1866,6 +2050,7 @@ pkgs.writeShellApplication {
       {
         declare -p HOLDER_PID MASK_PATTERNS SYNC_EXCLUDES SYNC_MANIFEST
         declare -p DOCK_GUESTS DOCK_SRCS WORKSPACE_GUEST VERBOSITY
+        declare -p GIT_DOCK_SRC GIT_DOCK_GUEST PWD_REPO_COMMON
       } > "$RUNDIR/mount.env"
       # The mask globs again, one per line, for consumers that cannot source
       # bash: the terminal's mount picker names them next to the mode choice.
@@ -1879,6 +2064,43 @@ pkgs.writeShellApplication {
       printf '#!%s\nexec %s %s "$@"\n' \
         "${pkgs.bash}/bin/sh" "${mountCtl}" "$(printf '%q' "$RUNDIR")" > "$RUNDIR/mount"
       chmod +x "$RUNDIR/mount"
+
+      # The launch directory as a record of the mount controller, so its
+      # per-tree verbs (sync, reset, discard) and every consumer of the
+      # records (list, the terminal's mount picker) cover it too. pwd=1
+      # keeps remove and remount away from it: bwrap binds it, not the
+      # controller. Same keys as a controller-written record.
+      mkdir -p "$RUNDIR/mounts/@pwd"
+      PWD_UPPER=""
+      [ "$PWD_MODE" != "overlay" ] || PWD_UPPER="$RUNDIR/workspace-upper"
+      {
+        printf 'name=@pwd\n'
+        printf 'pwd=1\n'
+        printf 'host=%s\n' "$WORKSPACE_HOST"
+        printf 'guest=%s\n' "$WORKSPACE_GUEST"
+        printf 'mode=%s\n' "$PWD_MODE"
+        printf 'point=\n'
+        printf 'fixed=0\n'
+        printf 'attached=1\n'
+        printf 'copy=%s\n' "$WORKSPACE_COPY"
+        printf 'track=%s\n' "$TRACK_GIT"
+        printf 'upper=%s\n' "$PWD_UPPER"
+        printf 'work=\n'
+        printf 'added=%s\n' "$(date +%s)"
+      } > "$RUNDIR/mounts/@pwd/record"
+
+      # A worktree bound directly: the controller binds its common dir under
+      # the git dock, and the tree's own .git file (naming a host path) is
+      # shadowed with the pointer it wrote. After the workspace bind in
+      # BWRAP_ARGS, since bwrap mounts in argument order.
+      if [ "$PWD_WORKTREE" = "1" ]; then
+        if PWD_DOTGIT=$("$RUNDIR/mount" attach-git @pwd "$PWD_REPO_NAME") && [ -n "$PWD_DOTGIT" ]; then
+          BWRAP_ARGS+=(--ro-bind "$PWD_DOTGIT" "$WORKSPACE_GUEST/.git")
+          log "worktree: its repo is at $GIT_DOCK_GUEST/$PWD_REPO_NAME in the jail ($(jail_mode_label "$PWD_MODE"))"
+        else
+          warn "$WORKSPACE_HOST is a worktree whose repo could not be bound: in-jail git will not work there"
+        fi
+      fi
     fi
 
     # Extra mounts land under /workspace by default (see WORKSPACE_ROOT
@@ -1903,6 +2125,10 @@ pkgs.writeShellApplication {
     # Guest path of every extra mount, which an MCP profile's bind must not
     # overlap (mcp_bind_args).
     EXTRA_MOUNT_GUESTS=()
+    # Guest paths of the fixed mounts, whose trees fixed_arm attaches once
+    # bwrap has bound their anchors.
+    FIXED_GUESTS=()
+    FIXED_POINTS=()
     for spec in "''${EXTRA_MOUNTS[@]+"''${EXTRA_MOUNTS[@]}"}"; do
       mmode="''${spec##*:}"
       paths="''${spec%:*}"
@@ -1920,7 +2146,10 @@ pkgs.writeShellApplication {
         else
           # basename handles trailing slashes ('/devel/test/' -> 'test');
           # what it can't name (/, ., ..) has to be spelled out by hand.
-          mountname=$(basename -- "$hostpath")
+          # Worktrees and the launch directory's main checkout get repo
+          # based names (jail_mount_name), the same ones the controller
+          # derives for a live mount.
+          mountname=$(jail_mount_name "$hostpath" "$PWD_REPO_COMMON")
           case "$mountname" in
             /|.|..)
               err "cannot derive a mount target from '$hostpath'"
@@ -1945,13 +2174,20 @@ pkgs.writeShellApplication {
         continue
       fi
       # --allow-fixed: a guest path outside every dock is still honoured at
-      # launch, through a bwrap bind of the holder-side mountpoint; such a
-      # mount just cannot be detached before the session ends.
+      # launch. The controller binds an empty anchor in the holder and
+      # prepares the tree without mounting it; bwrap binds the anchor here,
+      # read-only (nothing is on it yet, and a tree mounted on it later
+      # keeps its own flags), and fixed_arm below mounts the tree on top
+      # once bwrap has. See the header of lib/mount-ctl.sh.
       mount_out=$("$RUNDIR/mount" add --mode "$mmode" --guest "$guestpath" --allow-fixed -- "$hostpath") ||
         die "mounting $hostpath failed"
       IFS=$'\t' read -r _ mount_point mount_fixed <<< "$mount_out"
       if [ "$mount_fixed" = "1" ]; then
-        BWRAP_ARGS+=(--bind "$mount_point" "$guestpath")
+        BWRAP_ARGS+=(--ro-bind "$mount_point" "$guestpath")
+        FIXED_GUESTS+=("$guestpath")
+        # Canonical, since it is matched against the kernel's view of the
+        # anchor (fixed_anchors_bound) and --tmpdir may go through a symlink.
+        FIXED_POINTS+=("$(readlink -f -- "$mount_point")")
       fi
     done
 
@@ -2001,6 +2237,7 @@ pkgs.writeShellApplication {
         BWRAP_ARGS+=(--setenv SELFTEST_LIMITS 0)
       fi
       BWRAP_ARGS+=(--ro-bind "${selftestProbe}" /selftest.sh)
+      fixed_arm
       run_jail bwrap "''${BWRAP_ARGS[@]}" -- "${pkgs.bash}/bin/sh" /selftest.sh
       exit $?
     fi
@@ -2319,6 +2556,7 @@ pkgs.writeShellApplication {
     LAUNCHED=1
     # Always through the holder, filter or not: its mount namespace is what
     # live mounts propagate through.
+    fixed_arm
     run_jail bwrap "''${BWRAP_ARGS[@]}" -- ${toolExe} "''${TOOL_ARGS[@]+"''${TOOL_ARGS[@]}"}"
   '';
 }

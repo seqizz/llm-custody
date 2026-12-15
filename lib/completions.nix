@@ -69,6 +69,11 @@ let
       desc = "Mount the workspace at its host path";
     }
     {
+      flag = "--pwd-name";
+      arg = "string";
+      desc = "Name of the launch directory in the jail";
+    }
+    {
       flag = "--tmpdir";
       arg = "dir";
       desc = "Directory holding the runtime data of this run";
@@ -329,6 +334,53 @@ let
               desc = "Drop the jail side changes unsynced";
             }
           ];
+        }
+        {
+          name = "remount";
+          desc = "Detach a mount and attach the same tree again in another mode";
+          flags = [
+            (modeFlag "The new mode")
+            {
+              flag = "--auto";
+              arg = "none";
+              desc = "Sync the jail side back without asking";
+            }
+            {
+              flag = "--discard";
+              arg = "none";
+              desc = "Drop the jail side changes unsynced";
+            }
+          ];
+        }
+        {
+          name = "sync";
+          desc = "Review and sync one tree back to the host";
+        }
+        {
+          name = "reset";
+          desc = "Make a copied tree match the host tree again";
+          flags = [
+            {
+              flag = "--yes";
+              arg = "none";
+              desc = "Do not ask before dropping unsynced work";
+            }
+          ];
+        }
+        {
+          name = "discard";
+          desc = "Drop the changes of a copied tree since its last sync";
+          flags = [
+            {
+              flag = "--yes";
+              arg = "none";
+              desc = "Do not ask before dropping unsynced work";
+            }
+          ];
+        }
+        {
+          name = "diff";
+          desc = "Review the unsynced changes of one tree file by file";
         }
         {
           name = "list";

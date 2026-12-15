@@ -86,12 +86,23 @@ controller does the work; this only finds it.
                    read-write, limited and nogit bind a copy that syncs back
                    on request, overlay is copy-on-write
   remove [--auto|--discard] NAME|GUESTPATH   (aliases: rm, umount)
-  list             what this session has attached
+  remount --mode MODE [--auto|--discard] NAME|GUESTPATH
+                   remove, then add the same host path at the same guest
+                   path in another mode
+  sync NAME|GUESTPATH          review and sync one tree back to the host
+  reset [--yes] NAME|GUESTPATH make a copied tree match the host tree again
+  discard [--yes] NAME|GUESTPATH
+                   drop a copied tree's changes since its last sync
+  diff NAME|GUESTPATH          per-file review of a tree's unsynced changes,
+                               read only
+  list             what this session has attached, @pwd being the launch
+                   directory (sync, reset and discard only)
   docks            the guest directories a live mount can go under
   (no command)     prompt for a host path and add it read-only
 
-A mount lands under a dock (/workspace or /mnt) so it can be detached again;
-anything else is fixed for the life of the session.
+A live mount lands under a dock (/workspace or /mnt). A guest path outside
+the docks can only be set up at launch; removing that mount leaves its guest
+path as an empty slot, which add --guest PATH fills again.
 "
     );
 }

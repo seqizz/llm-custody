@@ -12,8 +12,14 @@
 # mid-session $RUNDIR/sync: plain `git status` may refresh (and so lock)
 # the index, which would collide with that sync's own `git add`. The
 # flag is exactly for status-reporting callers like this one.
+#
+# With a file argument, the count of each tree also goes there, one
+# SRC<TAB>COUNT line per manifest entry (SRC being its copy or upper dir),
+# for the terminal's mount picker, which shows it per tree and must not
+# spawn git on every keypress to get it.
 jail_dirty_count() {
-  local type src track n total=0
+  local trees="${1:-}" type src track n total=0
+  [ -z "$trees" ] || : >"$trees"
   [ -n "$SYNC_MANIFEST" ] && [ -f "$SYNC_MANIFEST" ] || {
     printf '0'
     return 0
@@ -54,6 +60,7 @@ jail_dirty_count() {
     *) continue ;;
     esac
     case "$n" in "" | *[!0-9]*) n=0 ;; esac
+    [ -z "$trees" ] || printf '%s\t%s\n' "$src" "$n" >>"$trees"
     total=$((total + n))
   done <"$SYNC_MANIFEST"
   printf '%s' "$total"
@@ -81,7 +88,8 @@ start_dirty_watcher() {
     # Reset before the count, so a signal landing while it runs still
     # causes one more pass over the state the sync left behind.
     kick=0
-    now=$(jail_dirty_count 2>/dev/null) || now=""
+    now=$(jail_dirty_count "$RUNDIR/dirty.trees.tmp" 2>/dev/null) || now=""
+    mv -f "$RUNDIR/dirty.trees.tmp" "$RUNDIR/dirty.trees" 2>/dev/null || true
     if [ -n "$now" ] && [ "$now" != "$last" ]; then
       printf '%s\n' "$now" >"$RUNDIR/dirty.tmp" 2>/dev/null &&
         mv -f "$RUNDIR/dirty.tmp" "$RUNDIR/dirty" 2>/dev/null || true

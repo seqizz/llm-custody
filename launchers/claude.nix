@@ -71,5 +71,26 @@ in
           hasCompletedProjectOnboarding: true
         })' > "$CLAUDE_JSON.tmp"
     mv "$CLAUDE_JSON.tmp" "$CLAUDE_JSON"
+
+    # Claude keys sessions by the cwd but its auto memory by the repo's main
+    # worktree, which git derives from where the common dir is. For a
+    # worktree launched directly that is its git dock entry
+    # ($GIT_DOCK_GUEST/<repo>), not the workspace path, so that key's memory
+    # dir is linked to the workspace key's: worktrees and the main checkout
+    # then share one memory as they share sessions. Project keys are the
+    # path with every non-alphanumeric character turned into '-'. A real
+    # directory with content at the link's place is left alone.
+    if [ "''${PWD_WORKTREE:-0}" = "1" ]; then
+      MEM_FROM="$GIT_DOCK_GUEST/$PWD_REPO_NAME"
+      MEM_WS_KEY="''${WORKSPACE_GUEST//[^a-zA-Z0-9]/-}"
+      MEM_FROM_KEY="''${MEM_FROM//[^a-zA-Z0-9]/-}"
+      MEM_LINK="$STATE_DIR/projects/$MEM_FROM_KEY/memory"
+      mkdir -p "$STATE_DIR/projects/$MEM_WS_KEY/memory" "$STATE_DIR/projects/$MEM_FROM_KEY"
+      if [ -L "$MEM_LINK" ] || [ ! -e "$MEM_LINK" ] || rmdir "$MEM_LINK" 2>/dev/null; then
+        ln -sfn "../$MEM_WS_KEY/memory" "$MEM_LINK"
+      else
+        warn "$MEM_LINK holds memory of its own, not linked to the workspace's: merge it by hand"
+      fi
+    fi
   '';
 }
