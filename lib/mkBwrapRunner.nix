@@ -209,8 +209,9 @@ pkgs.writeShellApplication {
                              outside the sandbox)
       --pwd-name NAME       Name of the launch directory in the jail
                              (/workspace/NAME). Default: its directory name,
-                             or for a git worktree the repo's name, so every
-                             worktree of a repo shares one session history
+                             or for a git worktree or a tracked subdirectory
+                             of a checkout the repo's name, so every
+                             launch in a repo shares one session history
       --tmpdir PATH         Directory to use for runtime data (default: ''${TMPDIR:-/tmp})
       --mount-MODE HOSTPATH[:GUESTPATH]
                              Extra mount (repeatable), MODE one of
@@ -483,6 +484,14 @@ pkgs.writeShellApplication {
     if [ -f "$WORKSPACE_HOST/.git" ] && jail_repo_of "$WORKSPACE_HOST" && [ -n "$JAIL_REPO_WT" ]; then
       PWD_REPO_COMMON="$JAIL_REPO_COMMON"
       PWD_REPO_NAME="$JAIL_REPO_NAME"
+      WORKSPACE_NAME="$JAIL_REPO_NAME"
+    elif [ ! -e "$WORKSPACE_HOST/.git" ] && PWD_REPO_TOP=$(jail_repo_top "$WORKSPACE_HOST") && jail_repo_of "$PWD_REPO_TOP"; then
+      # A tracked subdirectory of a checkout takes the repo's name as well,
+      # so a launch from deeper in the tree lands in the same history as one
+      # from its root. Only the name follows the repo: the jail still gets
+      # the launch directory alone, and PWD_REPO_NAME stays empty because
+      # there is no .git here to dock.
+      PWD_REPO_COMMON="$JAIL_REPO_COMMON"
       WORKSPACE_NAME="$JAIL_REPO_NAME"
     fi
     # Where the git dock is in the jail. Set this early because the tool

@@ -235,6 +235,19 @@ jail_repo_of() {
   JAIL_REPO_COMMON="$common"
 }
 
+# The root of the checkout that directory $1 is a subdirectory of, printed
+# only when HEAD tracks that directory: an untracked or ignored directory
+# inside some outer repo (a home directory kept in git, a build tree) is a
+# project of its own and keeps its own name.
+jail_repo_top() {
+  local dir="$1" top
+  command -v git >/dev/null 2>&1 || return 1
+  top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || return 1
+  [ -n "$top" ] || return 1
+  git -C "$dir" rev-parse --verify -q "HEAD:./" >/dev/null 2>&1 || return 1
+  printf '%s' "$top"
+}
+
 # The derived name of an extra mount of host tree $1, used when neither a
 # guest path nor a name was given: a worktree as REPO-worktree-WT, the main
 # checkout of the repo the launch directory is a worktree of ($2, that
