@@ -716,9 +716,6 @@ let
       bin = "llm-custody";
       cmdNames = map (c: c.name) commands;
       allCmdWords = lib.concatStringsSep " " cmdNames;
-      allSubWords = lib.concatStringsSep " " (
-        lib.unique (lib.concatMap (c: map (s: s.name) (subsOf c)) commands)
-      );
       toolWords = lib.concatStringsSep " " tools;
 
       ## bash

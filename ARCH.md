@@ -137,7 +137,9 @@ llm-custody launch <tool> [options] [-- tool-args...]
 | `--env KEY=VAL` | Pass environment variable into the sandbox (repeatable) | - |
 | `--x11` | Allow X11/Wayland clipboard access; without it, display vars are stripped so terminals use OSC 52 | off |
 | `--pwd-MODE` | How the jail sees the launch directory, same five modes: `--pwd-ro`, `--pwd-limited`, `--pwd-nogit`, `--pwd-overlay`, `--pwd-full` (see [Tree modes](#tree-modes)) | `--pwd-limited` |
+| `--pwd-name NAME` | Guest name of the launch directory (`/workspace/NAME`), plain name only. Default is its directory name, or the repo name when launching from a git worktree or a tracked subdirectory of a checkout, so every launch in a repo shares one session history. Ignored (with a warning) under `--same-path` | derived |
 | `--sync-exclude GLOB` | Never sync paths matching GLOB back to the host tree, in any mode that syncs (repeatable). Matched against tree-relative paths; unlike `--mask`, `*` crosses `/` here, so `*.log` covers every depth | - |
+| `--sync-discard` | At exit, drop every unsynced change instead of syncing it, tty or not, with a warning naming the count. Mid-session syncs are unaffected | off |
 | `--watch-interval N` | Seconds between unsynced-change checks during the session; 0 disables the watcher (see [Unsynced-change indicator](#unsynced-change-indicator)) | `15` |
 | `--selftest` | Run a sandbox self-check (full chain incl. netns, seccomp and the git wrapper) and exit; no in-jail `/login` needed | off |
 | `--dry-run` | Resolve everything and print it instead of launching: the session card, every `--mask` match merged per pattern across all trees as jail-side paths (first 20 per pattern, all with `-v`), the allowed domains, a grouped bwrap summary with `-v` and the raw bwrap argument list with `-vv`. Starts no network namespace and copies no trees | off |

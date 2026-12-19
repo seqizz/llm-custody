@@ -530,6 +530,31 @@ mod tests {
     }
 
     #[test]
+    fn domain_corpus() {
+        // The same corpus lib/net-filter.sh domain_valid is held to in
+        // tests/domain-corpus.sh (see the header of the corpus file for
+        // the format and the lowercasing difference between the two).
+        let corpus = include_str!("../tests/domain-corpus.tsv");
+        let mut cases = 0;
+        for line in corpus.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (want, domain) =
+                line.split_once('\t').expect("corpus line without TAB separator");
+            cases += 1;
+            match want {
+                "ok" => assert!(validate_domain(domain).is_ok(), "corpus ok rejected: {domain:?}"),
+                "bad" => {
+                    assert!(validate_domain(domain).is_err(), "corpus bad accepted: {domain:?}")
+                }
+                other => panic!("corpus line with unknown expectation {other:?}: {line:?}"),
+            }
+        }
+        assert!(cases > 0, "corpus ran no cases");
+    }
+
+    #[test]
     fn domain_modes() {
         for m in DOMAIN_MODES {
             assert!(validate_domain_mode(m).is_ok());

@@ -1,0 +1,51 @@
+# Shared corpus for the two domain validators that must agree:
+#   Rust:  toolbox/src/proto.rs validate_domain (lowercases itself)
+#   shell: lib/net-filter.sh domain_valid (callers lowercase first,
+#          so tests/domain-corpus.sh lowercases before calling it)
+# Format: <ok|bad><TAB><domain>, one per line. # comments and blank
+# lines are skipped. Control characters cannot appear here (TAB is
+# the separator, newline ends the line); those are covered by the
+# Rust unit tests in proto.rs instead.
+
+ok	example.com
+ok	a.b
+ok	a-b.c0.io
+ok	foo.bar.example.co.uk
+ok	sub-domain.example-site.com
+ok	123.example.com
+ok	0x7f.example.com
+ok	0xfeed.dev
+ok	1e5.example.com
+ok	0xzz.example.com
+ok	00x12.34
+ok	EXAMPLE.COM
+ok	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com
+ok	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+bad	
+bad	localhost
+bad	com
+bad	example.com.
+bad	.example.com
+bad	example..com
+bad	a..b
+bad	-example.com
+bad	example-.com
+bad	a.com-
+bad	exam ple.com
+bad	example/com
+bad	example#.com
+bad	example_com.com
+bad	*.example.com
+bad	exam!ple.com
+bad	exämple.com
+bad	127.0.0.1
+bad	127.1
+bad	0x7f.1
+bad	0x7f.0x1
+bad	0x5d.0xb8.0xd8.0x22
+bad	123.456
+bad	01.02
+bad	1.2.3.4.5
+bad	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com
+bad	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

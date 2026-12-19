@@ -333,24 +333,18 @@ fn step(attr: &str, reader: &mut BufReader<UnixStream>) -> Result<bool> {
             }
             Ok(true)
         }
-        proto::STATUS_DENIED => {
-            return Err(Error {
-                msg: format!("{attr}: refused - {}", msg.str_field("message")),
-                code: EXIT_DENIED,
-            })
-        }
+        proto::STATUS_DENIED => Err(Error {
+            msg: format!("{attr}: refused - {}", msg.str_field("message")),
+            code: EXIT_DENIED,
+        }),
         // Deliberately not EXIT_DENIED: the agent is told a refusal is a
         // final answer, and "the operator was away from the terminal" is
         // not one. Exit 4 says the question was never answered.
-        proto::STATUS_TIMEOUT => {
-            return Err(Error {
-                msg: format!("{attr}: unanswered - {}", msg.str_field("message")),
-                code: EXIT_UNANSWERED,
-            })
-        }
-        proto::STATUS_ERROR => {
-            return fail(format!("{attr}: {}", msg.str_field("message")))
-        }
-        other => return fail(format!("{attr}: unexpected broker status {other}")),
+        proto::STATUS_TIMEOUT => Err(Error {
+            msg: format!("{attr}: unanswered - {}", msg.str_field("message")),
+            code: EXIT_UNANSWERED,
+        }),
+        proto::STATUS_ERROR => fail(format!("{attr}: {}", msg.str_field("message"))),
+        other => fail(format!("{attr}: unexpected broker status {other}")),
     }
 }

@@ -6,7 +6,7 @@
     llm-agents.url = "github:numtide/llm-agents.nix";
   };
 
-  outputs = { self, nixpkgs, llm-agents, ... }@inputs:
+  outputs = { self, nixpkgs, llm-agents, ... }:
     let
       supportedSystems = [ "x86_64-linux" "aarch64-linux" ];
       tools = import ./tools.nix;
@@ -106,5 +106,13 @@
           };
         }
       );
+
+      # `nix flake check` suites: shellcheck, the shared domain corpus,
+      # runner flag parity, the sync-back shell test, deadnix, and the
+      # toolbox cargo tests plus clippy. See lib/checks.nix.
+      checks = forAllSystems (system:
+        import ./lib/checks.nix { pkgs = nixpkgs.legacyPackages.${system}; });
+
+      formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt);
     };
 }

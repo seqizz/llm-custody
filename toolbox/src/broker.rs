@@ -585,7 +585,7 @@ fn domain_command(launcher: &Path, persist: bool, name: &str) -> std::process::C
 /// what went wrong, and the one line of it the operator and the agent get to
 /// read, since neither can see the broker log.
 fn last_line(stderr: &str) -> Option<&str> {
-    stderr.lines().map(str::trim).filter(|l| !l.is_empty()).last()
+    stderr.lines().map(str::trim).rfind(|l| !l.is_empty())
 }
 
 /// A successful launcher's commentary (the mode it used, a warning about a

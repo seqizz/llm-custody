@@ -5,15 +5,22 @@
 # GNU coreutils/findutils/diffutils and setsid.
 #
 #   tests/sync-back-ignored.sh        exit 0 when every check passes
+#
+# LLMCUSTODY_TEST_LIB overrides the lib/ location. The flake check runs
+# this script as a standalone store file, which has no sibling lib/ to
+# resolve against.
 set -euo pipefail
 
-LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" && pwd)"
+LIB="${LLMCUSTODY_TEST_LIB:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" && pwd)}"
 ROOT=$(mktemp -d); [ -z "${KEEP:-}" ] || echo "$ROOT"
 trap '[ -n "${KEEP:-}" ] || rm -rf "$ROOT"' EXIT
 
 SYNC="$ROOT/sync-back"
 {
-  printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+  # Absolute bash path, not an env shebang: /usr/bin/env is not present
+  # in every sandbox this runs in (the flake check sandbox, for one),
+  # and exec then fails before the script starts.
+  printf '#!%s\nset -euo pipefail\n' "$(command -v bash)"
   cat "$LIB/log.sh" "$LIB/jail-tree.sh" "$LIB/sync-back.sh"
 } >"$SYNC"
 chmod +x "$SYNC"
@@ -36,6 +43,14 @@ ok() { printf 'ok    %s: %s\n' "$CASE" "$1"; }
 fail() {
   printf 'FAIL  %s: %s\n' "$CASE" "$1"
   FAILED=$((FAILED + 1))
+  # The sync output for this case is where the reason lives when a run
+  # behaves differently in another environment (the flake check sandbox,
+  # say); without it a FAIL line alone says nothing actionable.
+  if [ -n "${OUT:-}" ] && [ -f "$OUT" ]; then
+    printf '  --- sync output for %s ---\n' "$CASE" >&2
+    sed 's/^/  | /' "$OUT" >&2
+    printf '  --- end sync output ---\n' >&2
+  fi
 }
 check() {
   local what="$1"
