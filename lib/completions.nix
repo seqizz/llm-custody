@@ -92,6 +92,12 @@ let
     desc = "Extra mount, ${m.desc}, HOSTPATH or HOSTPATH-GUESTPATH";
   }) treeModes
   ++ map (m: {
+    flag = "--mount-${m.mode}-nomask";
+    repeat = true;
+    arg = "file";
+    desc = "Extra mount, ${m.desc}, the --mask globs left out for it";
+  }) treeModes
+  ++ map (m: {
     flag = "--pwd-${m.mode}";
     arg = "none";
     desc = "Launch directory, ${m.desc}";
@@ -307,6 +313,11 @@ let
           pos = "file";
           flags = [
             (modeFlag "How the tree is exposed to the jail")
+            {
+              flag = "--no-mask";
+              arg = "none";
+              desc = "Leave the --mask globs of the session out for this tree";
+            }
             {
               flag = "--guest";
               arg = "string";

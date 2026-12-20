@@ -561,9 +561,32 @@ pub fn run_launcher(exe: &Path, args: &[String], pause: bool) -> Result<()> {
     }
 }
 
+/// The `--mask` globs of the session behind a mount launcher. The runner
+/// writes them one per line to `mask-patterns` next to the launcher, which
+/// the registry reaches through a symlink. Empty for a session without masks.
+fn session_masks(launcher: &Path) -> Vec<String> {
+    let Ok(real) = fs::canonicalize(launcher) else {
+        return Vec::new();
+    };
+    let Some(rundir) = real.parent() else {
+        return Vec::new();
+    };
+    fs::read_to_string(rundir.join("mask-patterns"))
+        .map(|text| text.lines().filter(|l| !l.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Whether the answer to "apply the masks? [Y/n]" turns them off. Masked is
+/// the default, so only a plain no does.
+fn declines_masks(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "n" | "no")
+}
+
 /// With nothing else on the line this is a keybinding's way in: ask for the
-/// one thing it cannot know, the path, and attach it the safe way.
-pub fn prompt_for_mount() -> Result<Vec<String>> {
+/// one thing it cannot know, the path, and attach it the safe way. In a
+/// session with `--mask` globs a directory is followed by a second question,
+/// which names the globs and lets this one mount go without them.
+pub fn prompt_for_mount(launcher: &Path) -> Result<Vec<String>> {
     use std::io::{BufRead, Write};
     if !std::io::stdin().is_terminal() {
         return util::usage_err("mount needs a command (see: llm-custody mount --help)");
@@ -576,8 +599,26 @@ pub fn prompt_for_mount() -> Result<Vec<String>> {
     if path.is_empty() {
         return Err(Error { msg: String::new(), code: EXIT_ERROR });
     }
+    let mut args = vec!["add".to_string()];
+    let masks = session_masks(launcher);
+    // Masks only ever apply to a directory tree.
+    if !masks.is_empty() && Path::new(path).is_dir() {
+        eprintln!("masks of this session:");
+        for glob in &masks {
+            eprintln!("  {glob}");
+        }
+        eprint!("apply them to this mount? [Y/n] ");
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        std::io::stdin().lock().read_line(&mut answer)?;
+        if declines_masks(&answer) {
+            args.push("--no-mask".to_string());
+        }
+    }
     // `--` so a path starting with a dash is still a path.
-    Ok(vec!["add".to_string(), "--".to_string(), path.to_string()])
+    args.push("--".to_string());
+    args.push(path.to_string());
+    Ok(args)
 }
 
 #[cfg(test)]
@@ -594,6 +635,30 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    #[test]
+    fn masks_are_read_from_beside_the_launcher_the_registry_links_to() {
+        let dir = scratch("masks");
+        let rundir = dir.join("run");
+        fs::create_dir_all(&rundir).unwrap();
+        fs::write(rundir.join("mount"), "#!/bin/sh\n").unwrap();
+        symlink(rundir.join("mount"), dir.join("current.mount")).unwrap();
+        // No file: a session without masks, or a runner that writes none.
+        assert!(session_masks(&dir.join("current.mount")).is_empty());
+        fs::write(rundir.join("mask-patterns"), "secrets/*\n\n**/.env\n").unwrap();
+        assert_eq!(session_masks(&dir.join("current.mount")), ["secrets/*", "**/.env"]);
+        assert!(session_masks(&dir.join("gone.mount")).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_plain_no_turns_the_masks_off() {
+        assert!(declines_masks("n\n"));
+        assert!(declines_masks(" No \n"));
+        for kept in ["", "\n", "y\n", "yes\n", "nope\n", "q\n"] {
+            assert!(!declines_masks(kept), "{kept:?}");
+        }
     }
 
     /// Our own pid is the one process guaranteed to be alive while the test

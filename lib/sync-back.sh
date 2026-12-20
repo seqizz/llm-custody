@@ -15,6 +15,9 @@
 # Manifest format, one entry per line, tab-separated:
 #   copy<TAB>COPYDIR<TAB>TRACKGIT<TAB>HOSTTREE<TAB>LABEL
 #   overlay<TAB>UPPERDIR<TAB>-<TAB>HOSTTREE<TAB>LABEL
+# An optional sixth field holds per-tree flags. The one flag is `nomask`:
+# the tree was mounted unmasked (--mount-MODE-nomask, mount add --no-mask),
+# so the --mask globs are left out for it here as well.
 # Blank lines and '#' comments are ignored.
 
 MODE=prompt
@@ -1444,9 +1447,19 @@ fi
 
 # fd 3 for the manifest so the prompts above keep stdin/the tty to
 # themselves.
-while IFS=$'\t' read -r type src track host label <&3; do
+SESSION_MASKS=("${MASK_PATTERNS[@]+"${MASK_PATTERNS[@]}"}")
+while IFS=$'\t' read -r type src track host label flags <&3; do
   case "$type" in
   "" | \#*) continue ;;
+  esac
+  # Every mask consumer below (host_masked, reset_copy) reads MASK_PATTERNS,
+  # so an unmasked tree is synced with the list empty.
+  if [ "$flags" = "nomask" ]; then
+    MASK_PATTERNS=()
+  else
+    MASK_PATTERNS=("${SESSION_MASKS[@]+"${SESSION_MASKS[@]}"}")
+  fi
+  case "$type" in
   copy)
     if [ -d "$src" ] && [ -d "$track" ]; then
       sync_copy "$src" "$track" "$host" "$label"

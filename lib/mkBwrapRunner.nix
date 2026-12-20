@@ -103,6 +103,9 @@ pkgs.writeShellApplication {
     # session's whitelist can tag each name with where it came from.
     FILE_DOMAINS=()
     EXTRA_MOUNTS=()
+    # 1 for an extra mount the --mask globs are left out for
+    # (--mount-MODE-nomask), by the index of its EXTRA_MOUNTS entry.
+    EXTRA_MOUNT_NOMASK=()
     # --mcp-profile NAME: the mcpctl profiles this launch serves the tool.
     MCP_NAMES=()
     MASK_PATTERNS=()
@@ -224,6 +227,8 @@ pkgs.writeShellApplication {
                                full:    the real tree read-write - writes
                                         hit the host immediately
                              --mount alone is --mount-limited.
+                             --mount-MODE-nomask is the same mount with the
+                             --mask globs left out for that one tree.
                              GUESTPATH defaults to /workspace/<basename
                              HOSTPATH>; a relative GUESTPATH is resolved under
                              /workspace. Colliding targets are an error -
@@ -313,7 +318,9 @@ pkgs.writeShellApplication {
                              still needs an approval, where it is shown in
                              full. Without this flag such a request fails
       --mask GLOB           Hide files/dirs matching GLOB inside the workspace
-                             (binds empty file/dir over each match, repeatable)
+                             (binds empty file/dir over each match, repeatable).
+                             Applies to every extra mount too, except one
+                             given as --mount-MODE-nomask
       --no-net-filter       Disable network filtering (unrestricted access)
       --merge-config        Interactively merge root-level keys from the host
                              tool's settings.json into the jail-private
@@ -371,9 +378,12 @@ pkgs.writeShellApplication {
         --toolbox-dir)   need_arg "$@"; TOOLBOX_DIR="$2"; shift 2 ;;
         --same-path)     SAME_PATH=1; shift ;;
         --tmpdir)        need_arg "$@"; LLMCUSTODY_TMPDIR="$2"; shift 2 ;;
-        --mount)         need_arg "$@"; EXTRA_MOUNTS+=("$2:limited"); shift 2 ;;
+        --mount)         need_arg "$@"; EXTRA_MOUNTS+=("$2:limited"); EXTRA_MOUNT_NOMASK+=(0); shift 2 ;;
         --mount-ro|--mount-limited|--mount-nogit|--mount-overlay|--mount-full)
-                         need_arg "$@"; EXTRA_MOUNTS+=("$2:''${1#--mount-}"); shift 2 ;;
+                         need_arg "$@"; EXTRA_MOUNTS+=("$2:''${1#--mount-}"); EXTRA_MOUNT_NOMASK+=(0); shift 2 ;;
+        --mount-ro-nomask|--mount-limited-nomask|--mount-nogit-nomask|--mount-overlay-nomask|--mount-full-nomask)
+                         need_arg "$@"; mmode="''${1#--mount-}"
+                         EXTRA_MOUNTS+=("$2:''${mmode%-nomask}"); EXTRA_MOUNT_NOMASK+=(1); shift 2 ;;
         --pwd-ro|--pwd-limited|--pwd-nogit|--pwd-overlay|--pwd-full)
                          PWD_MODE="''${1#--pwd-}"; shift ;;
         --pwd-name)      need_arg "$@"; PWD_NAME_ARG="$2"; shift 2 ;;
@@ -2131,6 +2141,7 @@ pkgs.writeShellApplication {
     DRY_MOUNT_HOSTS=()
     DRY_MOUNT_GUESTS=()
     DRY_MOUNT_MODES=()
+    DRY_MOUNT_NOMASK=()
     # Guest path of every extra mount, which an MCP profile's bind must not
     # overlap (mcp_bind_args).
     EXTRA_MOUNT_GUESTS=()
@@ -2138,9 +2149,18 @@ pkgs.writeShellApplication {
     # bwrap has bound their anchors.
     FIXED_GUESTS=()
     FIXED_POINTS=()
-    for spec in "''${EXTRA_MOUNTS[@]+"''${EXTRA_MOUNTS[@]}"}"; do
+    for mi in "''${!EXTRA_MOUNTS[@]}"; do
+      spec="''${EXTRA_MOUNTS[$mi]}"
       mmode="''${spec##*:}"
       paths="''${spec%:*}"
+      mount_flags=()
+      mount_note=""
+      if [ "''${EXTRA_MOUNT_NOMASK[$mi]}" = "1" ]; then
+        mount_flags+=(--no-mask)
+        # On the card only when it changes anything: with no --mask glob
+        # every tree is unmasked.
+        [ "''${#MASK_PATTERNS[@]}" -eq 0 ] || mount_note="''${C_YELLOW}/nomask''${C_RESET}"
+      fi
       if [[ "$paths" == *:* ]]; then
         hostpath="''${paths%%:*}"; guestpath="''${paths#*:}"
       else
@@ -2174,12 +2194,13 @@ pkgs.writeShellApplication {
       fi
       EXTRA_MOUNT_COUNT=$((EXTRA_MOUNT_COUNT+1))
       EXTRA_MOUNT_GUESTS+=("$guestpath")
-      EXTRA_MOUNT_MODES="$EXTRA_MOUNT_MODES $(jail_mode_label "$mmode")"
+      EXTRA_MOUNT_MODES="$EXTRA_MOUNT_MODES $(jail_mode_label "$mmode")$mount_note"
       if [ "$DRYRUN" = "1" ]; then
         log "would mount $hostpath at $guestpath (mode $(jail_mode_label "$mmode"); nothing copied for --dry-run)"
         DRY_MOUNT_HOSTS+=("$hostpath")
         DRY_MOUNT_GUESTS+=("$guestpath")
         DRY_MOUNT_MODES+=("$mmode")
+        DRY_MOUNT_NOMASK+=("''${EXTRA_MOUNT_NOMASK[$mi]}")
         continue
       fi
       # --allow-fixed: a guest path outside every dock is still honoured at
@@ -2188,7 +2209,8 @@ pkgs.writeShellApplication {
       # read-only (nothing is on it yet, and a tree mounted on it later
       # keeps its own flags), and fixed_arm below mounts the tree on top
       # once bwrap has. See the header of lib/mount-ctl.sh.
-      mount_out=$("$RUNDIR/mount" add --mode "$mmode" --guest "$guestpath" --allow-fixed -- "$hostpath") ||
+      mount_out=$("$RUNDIR/mount" add --mode "$mmode" --guest "$guestpath" --allow-fixed \
+        "''${mount_flags[@]+"''${mount_flags[@]}"}" -- "$hostpath") ||
         die "mounting $hostpath failed"
       IFS=$'\t' read -r _ mount_point mount_fixed <<< "$mount_out"
       if [ "$mount_fixed" = "1" ]; then

@@ -81,10 +81,12 @@ Usage: llm-custody [--pid PID] [--pause] mount [COMMAND [ARG...]]
 Attach a host tree to a running jail, or detach one. The session's own mount
 controller does the work; this only finds it.
 
-  add [--mode ro|full|limited|nogit|overlay] [--guest PATH] [--name NAME] HOSTPATH
+  add [--mode ro|full|limited|nogit|overlay] [--no-mask] [--guest PATH]
+      [--name NAME] HOSTPATH
                    ro is the default. full hands the jail the real tree
                    read-write, limited and nogit bind a copy that syncs back
-                   on request, overlay is copy-on-write
+                   on request, overlay is copy-on-write. --no-mask leaves the
+                   session's --mask globs out for this one tree
   remove [--auto|--discard] NAME|GUESTPATH   (aliases: rm, umount)
   remount --mode MODE [--auto|--discard] NAME|GUESTPATH
                    remove, then add the same host path at the same guest
@@ -98,7 +100,8 @@ controller does the work; this only finds it.
   list             what this session has attached, @pwd being the launch
                    directory (sync, reset and discard only)
   docks            the guest directories a live mount can go under
-  (no command)     prompt for a host path and add it read-only
+  (no command)     prompt for a host path and add it read-only. A session
+                   with --mask globs lists them and asks whether they apply
 
 A live mount lands under a dock (/workspace or /mnt). A guest path outside
 the docks can only be set up at launch; removing that mount leaves its guest
@@ -348,7 +351,7 @@ fn cmd_mount(g: &Global, args: &[String]) -> Result<()> {
         return Ok(());
     }
     let target = Registry::open().resolve_mount(g.pid.as_deref())?;
-    let args = if args.is_empty() { session::prompt_for_mount()? } else { mount_args(args) };
+    let args = if args.is_empty() { session::prompt_for_mount(&target)? } else { mount_args(args) };
     session::run_launcher(&target, &args, g.pause)
 }
 

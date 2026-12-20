@@ -47,6 +47,10 @@ dry_mask_report() {
       notes+=("${DRY_MOUNT_GUESTS[$i]} is a single file, masks do not apply to it")
       continue
     fi
+    if [ "${DRY_MOUNT_NOMASK[$i]}" = "1" ]; then
+      notes+=("${C_YELLOW}${DRY_MOUNT_GUESTS[$i]} is mounted unmasked (--mount-$mode-nomask)${C_RESET}")
+      continue
+    fi
     case "$mode" in
     limited | nogit) kind=delete ;;
     *) kind=shadow ;;

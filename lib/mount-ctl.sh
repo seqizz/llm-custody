@@ -62,7 +62,7 @@ PWD_REPO_COMMON=""
 
 usage() {
   cat <<'USAGE'
-Usage: mount add [--mode MODE] [--guest PATH] [--name NAME] HOSTPATH
+Usage: mount add [--mode MODE] [--no-mask] [--guest PATH] [--name NAME] HOSTPATH
        mount remove [--auto|--discard] NAME|GUESTPATH
        mount remount --mode MODE [--auto|--discard] NAME|GUESTPATH
        mount sync NAME|GUESTPATH
@@ -83,12 +83,16 @@ Usage: mount add [--mode MODE] [--guest PATH] [--name NAME] HOSTPATH
            --guest PATH    where the jail sees it (default: under the first
                            dock, named after HOSTPATH)
            --name NAME     the mount's name, for remove and list
+           --no-mask       leave the session's --mask globs out for this
+                           tree: nothing is deleted from its copy or
+                           shadowed, and a reset keeps it that way
   remove   detach it again. A copy or overlay is offered for sync-back
            first; --auto syncs a copy without asking, --discard skips it.
            A fixed mount leaves its guest path behind as an empty slot,
            which add --guest PATH fills again
   remount  remove, then add the same host path at the same guest path in
-           another mode (sync options as for remove)
+           another mode (sync options as for remove). A tree added with
+           --no-mask stays unmasked
   sync     review and sync one tree back to the host
   reset    make a copied tree match the host tree again, masks re-applied
   discard  drop a copied tree's changes since its last sync
@@ -393,8 +397,9 @@ git_detach() {
 # nosuid,nodev on every bind, as bwrap sets them on its own: a mount that
 # reaches the jail by propagation carries only the flags it was made with.
 attach_content() {
-  local mdir="$1" quiet="${2:-}" rec host guest mode point copy upper work hooks
+  local mdir="$1" quiet="${2:-}" rec host guest mode point copy upper work hooks masked=1
   rec="$mdir/record"
+  [ "$(record_get "$rec" nomask)" != "1" ] || masked=0
   host=$(record_get "$rec" host)
   guest=$(record_get "$rec" guest)
   mode=$(record_get "$rec" mode)
@@ -408,7 +413,7 @@ attach_content() {
       err "binding $host failed"
       return 1
     fi
-    if [ -d "$host" ]; then shadow_masks "$host" "$point" "$mdir/masks" "$guest" "$quiet"; fi
+    if [ "$masked" = "1" ] && [ -d "$host" ]; then shadow_masks "$host" "$point" "$mdir/masks" "$guest" "$quiet"; fi
     ;;
   full)
     if ! holder_bind_own "$host" "$point" nosuid,nodev; then
@@ -435,7 +440,7 @@ attach_content() {
       holder mount --bind -o ro,nosuid,nodev "$host/.git/worktrees" "$point/.git/worktrees" ||
         warn "could not bind $host/.git/worktrees read-only"
     fi
-    if [ -d "$host" ]; then shadow_masks "$host" "$point" "$mdir/masks" "$guest" "$quiet"; fi
+    if [ "$masked" = "1" ] && [ -d "$host" ]; then shadow_masks "$host" "$point" "$mdir/masks" "$guest" "$quiet"; fi
     ;;
   limited | nogit)
     if ! holder_bind_own "$copy" "$point" nosuid,nodev; then
@@ -452,7 +457,7 @@ attach_content() {
       hint "with user xattr support (tmpfs: kernel >= 6.6); try --tmpdir on disk"
       return 1
     fi
-    shadow_masks "$host" "$point" "$mdir/masks" "$guest" "$quiet"
+    [ "$masked" != "1" ] || shadow_masks "$host" "$point" "$mdir/masks" "$guest" "$quiet"
     ;;
   esac
   case "$mode" in
@@ -492,7 +497,7 @@ cmd_attach_git() {
 
 cmd_add() {
   local mode="ro" guest="" name="" host="" allow_fixed=0 point="" fixed=0 new_anchor=0
-  local mdir copy track upper work label
+  local mdir copy track upper work label nomask=0 flags
   while [ $# -gt 0 ]; do
     case "$1" in
     --mode)
@@ -509,6 +514,10 @@ cmd_add() {
       [ $# -ge 2 ] || die "--name needs a value"
       name="$2"
       shift 2
+      ;;
+    --no-mask)
+      nomask=1
+      shift
       ;;
     # Launch-time only: the runner can still anchor a non-dock guest path
     # for bwrap to bind, a live caller cannot.
@@ -644,6 +653,14 @@ cmd_add() {
   track=""
   upper=""
   work=""
+  # The sixth manifest field, which carries the choice to the sync-back.
+  flags=""
+  if [ "$nomask" = "1" ]; then
+    flags=$'\tnomask'
+    if [ -d "$host" ] && [ "${#MASK_PATTERNS[@]}" -gt 0 ]; then
+      warn "$label is unmasked, as asked: the ${#MASK_PATTERNS[@]} --mask glob(s) of this session do not apply to it"
+    fi
+  fi
   case "$mode" in
   limited | nogit)
     command -v git >/dev/null 2>&1 || die "mode $mode needs git (it records the baseline used for sync-back)"
@@ -651,13 +668,13 @@ cmd_add() {
     track="$mdir/track.git"
     log "mode $mode - copying $host into $RUNDIR (history stays on the host)"
     jail_copy_tree "$host" "$copy"
-    jail_apply_masks "$copy" "the copy of $host"
+    [ "$nomask" = "1" ] || jail_apply_masks "$copy" "the copy of $host"
     # -e: a worktree's .git is a file, and its branch name carries over.
     if [ "$mode" = "limited" ] && [ -e "$host/.git" ]; then
       jail_init_repo "$copy" "$host" "jail repo for $guest"
     fi
     jail_track_init "$copy" "$track"
-    printf 'copy\t%s\t%s\t%s\t%s\n' "$copy" "$track" "$host" "$label" >>"$SYNC_MANIFEST"
+    printf 'copy\t%s\t%s\t%s\t%s%s\n' "$copy" "$track" "$host" "$label" "$flags" >>"$SYNC_MANIFEST"
     ;;
   overlay)
     # Upper and work dir must share a filesystem (overlayfs requirement);
@@ -667,7 +684,7 @@ cmd_add() {
     upper="$mdir/upper"
     work="$mdir/work"
     mkdir -p "$upper" "$work"
-    printf 'overlay\t%s\t-\t%s\t%s\n' "$upper" "$host" "overlay $label" >>"$SYNC_MANIFEST"
+    printf 'overlay\t%s\t-\t%s\t%s%s\n' "$upper" "$host" "overlay $label" "$flags" >>"$SYNC_MANIFEST"
     ;;
   esac
 
@@ -683,6 +700,7 @@ cmd_add() {
     printf 'track=%s\n' "$track"
     printf 'upper=%s\n' "$upper"
     printf 'work=%s\n' "$work"
+    printf 'nomask=%s\n' "$nomask"
     printf 'added=%s\n' "$(date +%s)"
   } >"$mdir/record.tmp"
   mv -f "$mdir/record.tmp" "$mdir/record"
@@ -693,7 +711,7 @@ cmd_add() {
     # here, against the same host tree attach-fixed will shadow.
     case "$mode" in
     ro | full | overlay)
-      if [ -d "$host" ]; then mask_report_direct "$host" "$guest"; fi
+      if [ "$nomask" != "1" ] && [ -d "$host" ]; then mask_report_direct "$host" "$guest"; fi
       ;;
     esac
   elif ! attach_content "$mdir"; then
@@ -770,14 +788,15 @@ tree_label() {
 # restricted to it. Fails for a tree bound directly, which has nothing to
 # sync.
 manifest_one() {
-  local mdir="$1" rec copy upper
+  local mdir="$1" rec copy upper flags=""
   rec="$mdir/record"
   copy=$(record_get "$rec" copy)
   upper=$(record_get "$rec" upper)
+  [ "$(record_get "$rec" nomask)" != "1" ] || flags=$'\tnomask'
   if [ -n "$copy" ]; then
-    printf 'copy\t%s\t%s\t%s\t%s\n' "$copy" "$(record_get "$rec" track)" "$(record_get "$rec" host)" "$(tree_label "$rec")" >"$mdir/manifest-one"
+    printf 'copy\t%s\t%s\t%s\t%s%s\n' "$copy" "$(record_get "$rec" track)" "$(record_get "$rec" host)" "$(tree_label "$rec")" "$flags" >"$mdir/manifest-one"
   elif [ -n "$upper" ]; then
-    printf 'overlay\t%s\t-\t%s\t%s\n' "$upper" "$(record_get "$rec" host)" "$(tree_label "$rec")" >"$mdir/manifest-one"
+    printf 'overlay\t%s\t-\t%s\t%s%s\n' "$upper" "$(record_get "$rec" host)" "$(tree_label "$rec")" "$flags" >"$mdir/manifest-one"
   else
     return 1
   fi
@@ -874,7 +893,7 @@ cmd_remove() {
 # the add finds the slot again.
 cmd_remount() {
   local newmode="" want="" mdir rec host guest name mode
-  local -a rmargs=()
+  local -a rmargs=() addargs=()
   while [ $# -gt 0 ]; do
     case "$1" in
     --mode)
@@ -912,8 +931,9 @@ cmd_remount() {
   mode=$(record_get "$rec" mode)
   [ "$newmode" != "$mode" ] || die "$guest is already mode $mode"
   [ -e "$host" ] || die "host path $host is gone, nothing to mount again"
+  [ "$(record_get "$rec" nomask)" != "1" ] || addargs+=(--no-mask)
   cmd_remove "${rmargs[@]+"${rmargs[@]}"}" "$name"
-  if ! cmd_add --mode "$newmode" --guest "$guest" --name "$name" -- "$host" >/dev/null; then
+  if ! cmd_add --mode "$newmode" --guest "$guest" --name "$name" "${addargs[@]+"${addargs[@]}"}" -- "$host" >/dev/null; then
     err "$guest was removed, but mounting it again in mode $newmode failed"
     exit 1
   fi
@@ -995,6 +1015,7 @@ cmd_list() {
     tail=""
     [ "$fixed" != "1" ] || tail=", fixed"
     [ -z "$(record_get "$rec" gitdock)" ] || tail="$tail, worktree"
+    [ "$(record_get "$rec" nomask)" != "1" ] || tail="$tail, unmasked"
     [ "$(record_get "$rec" pwd)" != "1" ] || tail=", launch directory"
     printf '%s%-18s%s %s  %s %s<- %s%s%s\n' \
       "$C_BOLD" "$name" "$C_RESET" "$mode" "$guest" "$C_DIM" "$host" "$tail$n" "$C_RESET"
