@@ -1,25 +1,24 @@
 # What a run publishes about itself to the terminal and the session
 # registry: WezTerm user vars, the session state record and the window
 # title. Interpolated into lib/mkBwrapRunner.nix (no Nix interpolation in
-# here); reads the runner's TOOL_NAME, WORKSPACE_HOST, PWD_MODE,
+# here); reads the runner's TOOL_NAME, CUSTODY_CLI, WORKSPACE_HOST, PWD_MODE,
 # RUNDIR, SYNC_MANIFEST, DOMAIN_REG, BROKER_DIR and REG_DIR at call time,
 # and sets STATE_REG, USERVAR_SET, JAIL_MARK and USERVAR_ON.
 
 # Publish per-run facts as WezTerm user vars, so the terminal config can
-# act on them: llm_custody_sync carries this run's mid-session sync
-# command (a keybinding can fire it via
-# pane:get_user_vars().llm_custody_sync instead of the operator having
-# to catch - and keep - the path printed at launch), llm_custody_jail
-# carries the jail marker plus tool name for the tab title. Written
-# straight to the terminal device so they never end up in a redirected
-# stdout, and wrapped in tmux's DCS passthrough when there is a tmux
-# between us and the terminal. Empty value = session gone.
+# show them: llm_custody_jail carries the jail marker plus tool name for
+# the tab title, llm_custody_state says which session the pane holds
+# (see session_facts below). Written straight to the terminal device so
+# they never end up in a redirected stdout, and wrapped in tmux's DCS
+# passthrough when there is a tmux between us and the terminal. Empty
+# value = session gone.
 #
-# llm_custody_sync stays strictly "absolute path or empty": it is a
-# command a binding execs, and a magic non-path value in it is one
-# consumer that skips its own guard away from being spawned as one.
-# Everything a consumer needs to *explain* a session instead of running
-# it lives in llm_custody_state (see session_state below).
+# A user var describes, it never names something to run. The jailed tool
+# writes to the same terminal, and although the pty proxy takes
+# llm_custody_* out of its output, a run without the proxy has no such
+# filter. The launchers a keybinding runs are in the registry record
+# (session_state), which only the host can write: a consumer takes the
+# pid from the terminal at most, and every path from there.
 emit_uservar() {
   local var="$1" value="$2" b64 seq
   b64=$(printf '%s' "$value" | base64 -w0)
@@ -38,7 +37,7 @@ emit_uservar() {
 # newline-separated key=value lines - first '=' splits, so values stay
 # free-form and only a newline (which none of these fields can hold)
 # would need escaping. Published as the llm_custody_state user var and
-# as $REG_DIR/<pid>.state, both written once at setup.
+# as the head of $REG_DIR/<pid>.state, both written once at setup.
 #
 # A record rather than more single-purpose variables, or magic values
 # inside existing ones: the questions a consumer asks keep growing (is
@@ -50,12 +49,18 @@ emit_uservar() {
 # $1 is the state: `sync` (isolated trees exist, `sync` names the
 # command that folds them back) or `direct` (every tree is bound
 # straight through, so the host already has whatever the agent wrote).
-session_state() {
+session_facts() {
   printf 'state=%s\n' "$1"
   printf 'tool=%s\n' "$TOOL_NAME"
   printf 'pid=%s\n' "$$"
   printf 'workspace=%s\n' "$WORKSPACE_HOST"
   printf 'mode=%s\n' "$PWD_MODE"
+}
+
+# The registry record: the facts above plus everything a consumer *runs*
+# for this session. Host-side only, $1 as for session_facts.
+session_state() {
+  session_facts "$1"
   # The launchers exist in every run, whatever the state: a session that
   # bound everything straight through can still gain a copy mount later,
   # and the sync command then has something to do.
@@ -74,17 +79,21 @@ session_state() {
   if [ -n "$BROKER_DIR" ]; then
     printf 'broker=%s\n' "$BROKER_DIR"
   fi
+  # The host-side CLI of this run, by store path: `nix run` puts no
+  # llm-custody on the host's PATH, and a keybinding that answers
+  # requests or fills the toolbox has to run this one.
+  printf 'cli=%s\n' "$CUSTODY_CLI"
 }
 
 # Writes the record to the registry and, where the terminal takes user
-# vars, out to it. One caller per state, but both of them need both
-# sinks and they must not drift.
+# vars, its facts out to it. One caller per state, but both of them need
+# both sinks and they must not drift.
 publish_state() {
   mkdir -p "$REG_DIR"
   STATE_REG="$REG_DIR/$$.state"
   session_state "$1" >"$STATE_REG"
   if [ "$USERVAR_ON" = "1" ]; then
-    emit_uservar llm_custody_state "$(session_state "$1")"
+    emit_uservar llm_custody_state "$(session_facts "$1")"
     USERVAR_SET=1
   fi
 }
@@ -104,7 +113,7 @@ set_title() {
 }
 
 # Whether this terminal gets user vars at all. Decided once, here,
-# because three separate places emit them (the sync path at setup, the
+# because three separate places emit them (the state record at setup, the
 # jail marker at launch, the dirty counter during the session) and they
 # must agree. Automatic only when WezTerm is detected, since terminals
 # that do not know the sequence may print it instead of consuming it;

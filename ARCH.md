@@ -256,16 +256,14 @@ Without `--dir`, the CLI targets the most recently started session's toolbox
 (`$XDG_RUNTIME_DIR/llm-custody/current.toolbox`, with `<pid>.toolbox` for a
 specific one) and falls back to the default path when no session is running.
 So answering a request needs no knowledge of which `--state-dir` that session
-used. The same path also goes out as the `llm_custody_toolbox` WezTerm user
-var, for a terminal keybinding that prompts for a name and runs the install;
-`--pause` holds the output on screen when that binding spawns a throwaway
-pane.
+used. A terminal keybinding that prompts for a name and runs the install
+takes the same link from the registry; `--pause` holds the output on screen
+when that binding spawns a throwaway pane.
 
-A second var, `llm_custody_toolbox_cmd`, carries the CLI's own store path.
+The session's state record carries the CLI's own store path as `cli`.
 `nix run .#pi` is the documented way to start a jail and it installs nothing
 on the host, so a keybinding that called `llm-custody` by name would find no
-such command; the store path always resolves. The var keeps the name it was
-introduced with, because consumers key on it.
+such command; the store path always resolves.
 
 ### Asking from inside the jail
 
@@ -822,8 +820,8 @@ asking, `--discard` skips it), then detaches.
 for another one, the flag being global and therefore written before the
 command), and with no command at all it prompts for a path and mounts it
 read-only - the shape a terminal keybinding wants. The launcher path is also
-published as the `llm_custody_mount` user var next to `llm_custody_sync`,
-and `--pause` keeps a spawned pane open over the output. A session started
+the `mount` key of the session's state record, and `--pause` keeps a spawned
+pane open over the output. A session started
 by a runner from before live mounts existed has no launcher and is reported
 as such.
 
@@ -914,9 +912,9 @@ resolved to the same address.
 `address=/#/` catch-all, with how often, names allowed since left out. The
 exit summary lists the same names.
 
-The launcher is published as the `llm_custody_domain` user var and as
-`$XDG_RUNTIME_DIR/llm-custody/<pid>.domain` / `current.domain`, all only
-when the network filter is on.
+The launcher is published as the `domain` key of the session's state record
+and as `$XDG_RUNTIME_DIR/llm-custody/<pid>.domain` / `current.domain`, all
+only when the network filter is on.
 
 ### MCP servers
 
@@ -1153,9 +1151,10 @@ copy is the agent's working tree, so review as usual.
 What a run *is* gets published once at setup, as a record of
 newline-separated `key=value` lines - first `=` splits, so values stay
 free-form and nothing but a newline (which none of these fields can hold)
-would need escaping. It goes to two sinks that never drift, because one
-function writes both: the registry file `<pid>.state`, and the WezTerm user
-var `llm_custody_state`.
+would need escaping. It goes to the registry file `<pid>.state`. Its first
+five keys, the ones that describe the session, also go to the terminal as
+the WezTerm user var `llm_custody_state`; one function writes them for both
+sinks, so they never drift.
 
 | Key | Value |
 |-----|-------|
@@ -1164,10 +1163,12 @@ var `llm_custody_state`.
 | `pid` | runner pid, the same one the registry filename carries |
 | `workspace` | host path of the workspace |
 | `mode` | how the launch directory is exposed: `ro` / `limited` / `nogit` / `overlay` / `full` |
-| `sync` | the mid-session sync command. Always present now that a copy mount can be attached after launch; `state=direct` means nothing was isolated *at launch* |
-| `manifest` | the sync manifest the command reads, empty for a session with nothing isolated |
-| `mount` | the session's mount launcher (`add` / `remove` / `list`), see [Live mounts](#live-mounts) |
-| `domain` | the session's domain launcher (`add` / `remove` / `list` / `blocked`), see [Live domain management](#live-domain-management). Absent with `--no-net-filter` |
+| `sync` | registry only. The mid-session sync command. Always present now that a copy mount can be attached after launch; `state=direct` means nothing was isolated *at launch* |
+| `manifest` | registry only. The sync manifest the command reads, empty for a session with nothing isolated |
+| `mount` | registry only. The session's mount launcher (`add` / `remove` / `list`), see [Live mounts](#live-mounts) |
+| `domain` | registry only. The session's domain launcher (`add` / `remove` / `list` / `blocked`), see [Live domain management](#live-domain-management). Absent with `--no-net-filter` |
+| `broker` | registry only. The directory of the session's request broker. Absent when the broker failed to start |
+| `cli` | registry only. Store path of the host-side `llm-custody` command of this run |
 
 A record rather than more single-purpose variables, or magic values stuffed
 into existing ones: the questions a consumer asks keep growing (is there
@@ -1177,53 +1178,89 @@ has to keep in step. **An unknown key is ignorable, so a consumer written
 today keeps working when a key is added** - parse the whole record, read the
 keys you know, ignore the rest.
 
-`llm_custody_sync` still carries the sync command on its own (path when
-there is one, empty otherwise) and stays strictly a path: it is what a
-binding execs, and a magic non-path value in it is one missing guard away
-from being spawned as a command.
+**Nothing a keybinding runs comes from a user var.** A user var reaches the
+terminal through the pty, and the jailed tool writes to that pty too. The
+pty proxy takes `llm_custody_*` out of the tool's output (see [The session
+card over the tool](#the-session-card-over-the-tool)), but a session
+without the proxy has no such filter, and a binding that ran a path out of
+a user var would run whatever the agent put there. So the paths live in the
+registry only, which no jail can write: `$XDG_RUNTIME_DIR/llm-custody` is
+not bound into the sandbox, and the runner refuses a registry directory
+that is not the invoking user's own (the `--tmpdir` fallback, used when
+`XDG_RUNTIME_DIR` is unset, sits in a shared directory).
 
-In a WezTerm pane this is enough for a one-key binding that can tell all
-three cases apart. All user vars are cleared when the session ends:
+A binding finds the session of a pane without reading anything the tool
+could have written: the jail's leader (the pty proxy, or `timeout`) is a
+host process and a child of the runner, so walking up from the pane's
+foreground process reaches a pid that has a `<pid>.state`. The `pid` of the
+user var is the fallback where there is no such process tree (the jail runs
+behind tmux, or in a pane of a mux domain); it is checked to be digits and
+selects a registry entry. In a session without the proxy the tool can write
+that var, so the entry can be another live session of the same user: no
+path of the agent's choosing runs, but the binding acts on the session the
+agent named. A binding that takes the fallback should show the record's
+`workspace` before it acts.
 
 ```lua
 -- wezterm.lua
 local shell = os.getenv('SHELL') or '/bin/sh'
+-- the runner's own choice: the runtime dir, or its --tmpdir default
+local registry = (os.getenv('XDG_RUNTIME_DIR') or os.getenv('TMPDIR') or '/tmp') .. '/llm-custody'
 
 -- key=value lines -> table. Unknown keys land in it and are simply unused.
-local function parse_state(raw)
-  if not raw or raw == '' then return nil end
+local function read_state(pid)
+  local f = io.open(('%s/%s.state'):format(registry, pid), 'r')
+  if not f then return nil end
   local state = {}
-  for line in raw:gmatch('[^\n]+') do
+  for line in f:lines() do
     local k, v = line:match('^([^=]+)=(.*)$')
     if k then state[k] = v end
   end
+  f:close()
   return state
+end
+
+-- `pid (comm) state ppid ...`, counted from the last ')' since comm is
+-- free text
+local function parent_pid(pid)
+  local f = io.open(('/proc/%d/stat'):format(pid), 'r')
+  if not f then return nil end
+  local stat = f:read('*a')
+  f:close()
+  return tonumber(stat:match('^.*%)%s+%S+%s+(%d+)'))
+end
+
+-- the session whose runner is an ancestor of the pane's foreground process
+local function session_of(pane)
+  local info = pane:get_foreground_process_info()
+  local pid = info and info.pid
+  for _ = 1, 8 do
+    if not pid or pid <= 1 then return nil end
+    local st = read_state(pid)
+    if st then return st end
+    pid = parent_pid(pid)
+  end
 end
 
 config.keys = {
   {
     key = 's', mods = 'CTRL|SHIFT',
     action = wezterm.action_callback(function(win, pane)
-      local st = parse_state(pane:get_user_vars().llm_custody_state)
+      local st = session_of(pane)
       if not st then
         win:toast_notification('llm-custody', 'no live jail session in this pane', nil, 3000)
         return
       end
-      if not st.sync then
-        win:toast_notification('llm-custody',
-          ('nothing to sync - --pwd-%s on %s'):format(st.mode, st.workspace),
-          nil, 4000)
-        return
-      end
       -- Own pane, because the sync prompts y/N per changed tree - and held
       -- open afterwards, because a bare spawn would close it together with
-      -- the report of what was applied.
+      -- the report of what was applied. The path is an argument of the
+      -- shell, never part of its script.
       win:perform_action(
         wezterm.action.SplitPane {
           direction = 'Down',
           size = { Percent = 35 },
           command = {
-            args = { shell, '-c', st.sync .. '; printf "\\n[finished, press enter]"; read -r _' },
+            args = { shell, '-c', '"$1"; printf "\\n[finished, press enter]"; read -r _', 'sync', st.sync },
           },
         },
         pane
@@ -1237,6 +1274,7 @@ Emission is automatic only when WezTerm is detected (`WEZTERM_PANE` or
 `TERM_PROGRAM=WezTerm`), since terminals that do not know the sequence may
 print it. `LLMCUSTODY_USERVAR=1` forces it on (e.g. a terminal that
 understands the same OSC but is not detected), `LLMCUSTODY_USERVAR=0` off.
+All user vars are cleared when the session ends.
 
 Another user var, `llm_custody_jail`, carries the jail marker and the tool
 name (`▥ pi`) for the whole session. The runner also sets the window title
@@ -1244,20 +1282,18 @@ to the same thing at launch, but the jailed tool sets its own title as soon
 as it starts and overwrites it - the user var is what a terminal config can
 keep in front of whatever the tool writes.
 
-Two more, `llm_custody_toolbox` and `llm_custody_toolbox_cmd`,
-carry this session's toolbox directory and the store path of the CLI that
-fills it, so a binding can prompt for a package and install it without
-resolving the registry itself and without llm-custody being on the host's
-PATH:
+The toolbox of a session is `<pid>.toolbox` in the registry and the command
+that fills it is the record's `cli`, so a binding can prompt for a package
+and install it without llm-custody being on the host's PATH:
 
 ```lua
 -- prompt, then provision into the toolbox of the pane's session
 wezterm.action_callback(function(window, pane)
-  local vars = pane:get_user_vars()
-  local dir = vars.llm_custody_toolbox
-  if not dir or dir == '' then return end
+  local st = session_of(pane)
+  if not st then return end
+  local dir = ('%s/%s.toolbox'):format(registry, st.pid)
   -- store path, because `nix run .#pi` installs nothing on the host
-  local cmd = vars.llm_custody_toolbox_cmd or 'llm-custody'
+  local cmd = st.cli or 'llm-custody'
   window:perform_action(wezterm.action.PromptInputLine {
     description = 'package(s) to add to the jail',
     action = wezterm.action_callback(function(w, p, line)
@@ -1365,6 +1401,22 @@ hiding it blanks the cells and resizes the tool's pty by one row and back,
 which a tool sees as two window-size changes and answers with a repaint.
 For the same reason the cells the card slides out of stay blank until that
 repaint.
+
+The proxy also keeps the tool from speaking for the session. The runner, its
+dirty watcher and the broker report to the terminal through `llm_custody_*`
+user vars (OSC 1337 `SetUserVar`), and the tool's output reaches the same
+terminal. A sequence in that output that sets a var of this namespace is
+taken out: the plain form, the copy inside a tmux passthrough, the C1
+spelling of the introducer (as UTF-8 and as the single byte), one split
+across reads, one padded with the control bytes or leading zeros a terminal
+passes over. Padding longer than the filter holds (64 bytes) costs the
+sequence, whatever it was. Every other sequence,
+other user vars included, passes unchanged. Without it the agent could paint
+its tab as waiting on a request, or name another session in
+`llm_custody_state`. With `LLMCUSTODY_PTY_PROXY=0`, or with stdout
+redirected, there is no proxy and so no filter, which is why nothing a
+keybinding runs is taken from a user var (see [The session state
+record](#the-session-state-record)).
 
 Nothing here is specific to one terminal: the card is plain cursor
 positioning and colour sequences. Seen working in WezTerm, uxterm and

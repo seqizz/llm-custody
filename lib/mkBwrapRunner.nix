@@ -168,6 +168,8 @@ pkgs.writeShellApplication {
     # The tool's registry name as a shell variable, for the plain-shell
     # helper files interpolated below, which cannot hold Nix interpolation.
     TOOL_NAME="${name}"
+    # Same reason: the host-side CLI, which the session state record names.
+    CUSTODY_CLI="${custodyCli}"
     # Same reason: the name of the toolbox symlink the sandbox resolves
     # through (lib/toolbox.nix currentLink).
     TOOLBOX_CURRENT_LINK="${toolbox.currentLink}"
@@ -1032,15 +1034,10 @@ pkgs.writeShellApplication {
       fi
 
       if [ "$USERVAR_SET" = "1" ]; then
-        emit_uservar llm_custody_sync ""
-        emit_uservar llm_custody_mount ""
-        emit_uservar llm_custody_domain ""
         emit_uservar llm_custody_state ""
         emit_uservar llm_custody_jail ""
         emit_uservar llm_custody_dirty ""
         emit_uservar llm_custody_requests ""
-        emit_uservar llm_custody_toolbox ""
-        emit_uservar llm_custody_toolbox_cmd ""
       fi
       if [ -n "$STATE_REG" ]; then
         rm -f "$STATE_REG"
@@ -2292,20 +2289,18 @@ pkgs.writeShellApplication {
     # --state-dir this session used.
     if [ "$DRYRUN" != "1" ]; then
       mkdir -p "$REG_DIR"
+      # Host-side consumers run the launchers this directory names, so it
+      # has to be this user's alone. Under XDG_RUNTIME_DIR it is; the
+      # --tmpdir fallback sits in a shared directory, where somebody else
+      # can have made it first.
+      if [ -L "$REG_DIR" ] || [ ! -O "$REG_DIR" ]; then
+        die "session registry $REG_DIR is not a directory owned by this user"
+      fi
+      chmod 700 "$REG_DIR"
       TOOLBOX_REG="$REG_DIR/$$.toolbox"
       ln -sfn "$TOOLBOX_DIR" "$TOOLBOX_REG"
       ln -sfn "$TOOLBOX_DIR" "$REG_DIR/current.toolbox"
       vlog "toolbox: $TOOLBOX_DIR -> ${toolbox.guestDir} (${custodyCli} toolbox add PKG)"
-      if [ "$USERVAR_ON" = "1" ]; then
-        emit_uservar llm_custody_toolbox "$TOOLBOX_DIR"
-        # The CLI's own store path alongside the directory: a consumer of the
-        # var above still has to *run* something, and with `nix run` there is
-        # no llm-custody on PATH to run. The store path always works. The var
-        # keeps its name because consumers key on it; its value is the whole
-        # CLI now, so a keybinding runs `"$cmd" --dir "$dir" toolbox add PKG`.
-        emit_uservar llm_custody_toolbox_cmd "${custodyCli}"
-        USERVAR_SET=1
-      fi
 
       # Package-request broker for this session. The jail gets one socket,
       # which speaks exactly one verb; approval runs on a second socket that
@@ -2444,16 +2439,6 @@ pkgs.writeShellApplication {
         vlog "live domains: $RUNDIR/domain add|remove|list|blocked (also $REG_DIR/current.domain, or llm-custody domain)"
       fi
 
-      # Terminals that understand OSC 1337 SetUserVar get both paths as
-      # variables too, which is what makes a one-key binding possible.
-      if [ "$USERVAR_ON" = "1" ]; then
-        emit_uservar llm_custody_sync "$RUNDIR/sync"
-        emit_uservar llm_custody_mount "$RUNDIR/mount"
-        if [ -n "$DOMAIN_REG" ]; then
-          emit_uservar llm_custody_domain "$RUNDIR/domain"
-        fi
-        USERVAR_SET=1
-      fi
       # The state names what the launch produced: isolated trees to fold
       # back, or everything bound straight through. A consumer told
       # `direct` still gets the sync path, for the mount attached later.

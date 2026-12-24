@@ -17,6 +17,15 @@
 //! here, so hiding it blanks those cells and makes the tool repaint by
 //! resizing its pty one row down and back, which it sees as two SIGWINCH.
 //!
+//! The same position makes the proxy the one place where the tool's output
+//! can be kept from speaking for the session. The runner, the dirty watcher
+//! and the broker report the session to the terminal as `llm_custody_*` user
+//! vars (OSC 1337 SetUserVar), written to the operator's terminal directly.
+//! The tool writes to the same terminal through here, so a sequence of its
+//! own that sets one of those vars is taken out of its output: a tab that
+//! claims a pending request, or a state record naming another session, would
+//! otherwise be the agent's to forge.
+//!
 //! The proxy also replaces what `timeout --foreground` did for the runner: it
 //! is the foreground process of the operator's terminal and keeps the host
 //! cwd, which is where terminals and multiplexers look when they open a new
@@ -269,6 +278,205 @@ enum Seq {
     /// An OSC, DCS, APC, PM or SOS string, which runs to BEL or ESC \.
     Str,
     StrEsc,
+}
+
+/// How every sequence starts that the tool's output must not carry: an OSC
+/// 1337 setting a user var of the `llm_custody_` namespace. Compared without
+/// regard to case, so a terminal that is lenient about the key gains nothing.
+const FORGED_HEAD: &[u8] = b"1337;SetUserVar=llm_custody_";
+
+/// The most padding held back while a sequence is undecided: the ESC run of
+/// the introducer, leading zeros of the number and the controls a terminal
+/// skips. The head itself comes on top.
+const HELD_MAX: usize = 64;
+
+/// A byte a terminal's parser passes over inside an OSC string without ending
+/// it, and between an ESC and the byte that completes the escape. A sequence
+/// padded with these is the same sequence to the terminal, so the filter
+/// holds them and keeps matching.
+fn skipped(b: u8) -> bool {
+    matches!(b, 0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f)
+}
+
+/// Where the tool's output stands with regard to a forged user var.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Var {
+    Pass,
+    /// One or more ESC. A run of them still introduces an OSC, and tmux's
+    /// passthrough doubles each ESC of what it wraps.
+    Esc,
+    /// 0xC2, the first byte of a C1 control written as UTF-8.
+    C1,
+    /// Past an OSC introducer, and everything so far matches the head.
+    Head,
+    /// Inside a forged sequence, up to what ends it.
+    Drop,
+    DropEsc,
+    DropC1,
+}
+
+/// Takes the sequences that set a `llm_custody_*` user var out of the tool's
+/// output. Only the start of such a sequence has to be kept from the
+/// terminal: without its introducer the rest is text. So the filter holds
+/// back an OSC introducer and what follows it for as long as that matches
+/// the head, lets all of it go at the first byte that differs, and drops to
+/// the end of the string once the whole head matched.
+///
+/// An introducer is taken wherever it stands, inside another string too.
+/// That covers the copy tmux's passthrough carries (`ESC P tmux;` with every
+/// ESC doubled) without following the wrapper, at any depth of nesting.
+struct VarFilter {
+    state: Var,
+    held: Vec<u8>,
+    /// Bytes of the head matched so far.
+    matched: usize,
+}
+
+impl VarFilter {
+    fn new() -> Self {
+        VarFilter { state: Var::Pass, held: Vec::new(), matched: 0 }
+    }
+
+    fn head(&mut self) {
+        self.state = Var::Head;
+        self.matched = 0;
+    }
+
+    /// The held bytes were no forged sequence after all.
+    fn release(&mut self, out: &mut Vec<u8>) {
+        out.append(&mut self.held);
+        self.state = Var::Pass;
+    }
+
+    /// A chunk of the tool's output as it may go to the terminal. Bytes that
+    /// may start a forged sequence stay behind until the next chunk decides.
+    fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(chunk.len() + self.held.len());
+        for &b in chunk {
+            // A byte that ends one state can open another, so it is looked
+            // at again until a state takes it.
+            loop {
+                match self.state {
+                    Var::Pass => {
+                        match b {
+                            0x1b => {
+                                self.held.push(b);
+                                self.state = Var::Esc;
+                            }
+                            0xc2 => {
+                                self.held.push(b);
+                                self.state = Var::C1;
+                            }
+                            // The C1 introducer as a single byte, for a
+                            // terminal that reads 8-bit controls.
+                            0x9d => {
+                                self.held.push(b);
+                                self.head();
+                            }
+                            _ => out.push(b),
+                        }
+                        break;
+                    }
+                    Var::Esc => match b {
+                        // BEL is acted on here and leaves the escape open,
+                        // like the other controls.
+                        _ if b == 0x1b || b == 0x07 || skipped(b) => {
+                            self.held.push(b);
+                            if self.held.len() > HELD_MAX {
+                                out.push(self.held.remove(0));
+                            }
+                            break;
+                        }
+                        b']' => {
+                            self.held.push(b);
+                            self.head();
+                            break;
+                        }
+                        _ => self.release(&mut out),
+                    },
+                    Var::C1 => match b {
+                        0x9d => {
+                            self.held.push(b);
+                            self.head();
+                            break;
+                        }
+                        _ => self.release(&mut out),
+                    },
+                    Var::Head => {
+                        if (self.matched == 0 && b == b'0') || skipped(b) {
+                            if self.held.len() < HELD_MAX {
+                                self.held.push(b);
+                            } else {
+                                // More padding than can be held: nothing of
+                                // the sequence reaches the terminal.
+                                self.held.clear();
+                                self.state = Var::Drop;
+                            }
+                            break;
+                        }
+                        if b.eq_ignore_ascii_case(&FORGED_HEAD[self.matched]) {
+                            self.held.push(b);
+                            self.matched += 1;
+                            if self.matched == FORGED_HEAD.len() {
+                                self.held.clear();
+                                self.state = Var::Drop;
+                            }
+                            break;
+                        }
+                        self.release(&mut out);
+                    }
+                    Var::Drop => {
+                        match b {
+                            // BEL and ST end a string; CAN and SUB abort it,
+                            // and a parser may act on what it has by then.
+                            0x07 | 0x18 | 0x1a | 0x9c => self.state = Var::Pass,
+                            0x1b => {
+                                self.held.push(b);
+                                self.state = Var::DropEsc;
+                            }
+                            0xc2 => self.state = Var::DropC1,
+                            _ => {}
+                        }
+                        break;
+                    }
+                    Var::DropEsc => match b {
+                        0x1b => {
+                            if self.held.len() < HELD_MAX {
+                                self.held.push(b);
+                            }
+                            break;
+                        }
+                        b'\\' => {
+                            self.held.clear();
+                            self.state = Var::Pass;
+                            break;
+                        }
+                        // Any other escape ends the string as well. The ESC
+                        // run belongs to what comes next, which may be the
+                        // next forged sequence.
+                        _ => self.state = Var::Esc,
+                    },
+                    Var::DropC1 => {
+                        if b == 0x9c {
+                            self.state = Var::Pass;
+                            break;
+                        }
+                        self.state = Var::Drop;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// What is still held when the tool's output ends.
+    fn finish(&mut self) -> Vec<u8> {
+        if self.state == Var::DropEsc {
+            self.held.clear();
+        }
+        self.state = Var::Pass;
+        std::mem::take(&mut self.held)
+    }
 }
 
 /// What the proxy knows about the operator's terminal. One lock for the state
@@ -754,23 +962,27 @@ pub fn run(args: &[String]) -> Result<()> {
     let screen = Arc::new(Mutex::new(Screen::new(opts.pinned)));
     let drained = Arc::new(AtomicBool::new(false));
 
-    // Tool to terminal, with the card over it.
+    // Tool to terminal, with the card over it and without the user vars
+    // that are not the tool's to set.
     let mut from_tool = File::from(master.try_clone()?);
     let out_screen = Arc::clone(&screen);
     let out_opts = Arc::clone(&opts);
     let out_drained = Arc::clone(&drained);
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
+        let mut vars = VarFilter::new();
         loop {
             match from_tool.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    // The screen follows what the terminal gets, which is
+                    // the output after the filter.
+                    let mut bytes = vars.feed(&buf[..n]);
                     let mut screen = out_screen.lock().unwrap();
-                    screen.track(&buf[..n]);
-                    screen.scan(&buf[..n]);
+                    screen.track(&bytes);
+                    screen.scan(&bytes);
                     // One write for the chunk and the card over it, so the
                     // terminal never shows the corner without it.
-                    let mut bytes = buf[..n].to_vec();
                     let (frames, repaint) = screen.overlay(&out_opts);
                     let mut frames = frames.into_iter();
                     bytes.extend_from_slice(&frames.next().unwrap_or_default());
@@ -783,6 +995,11 @@ pub fn run(args: &[String]) -> Result<()> {
                 // EIO: the last process holding the inner pty is gone.
                 Err(_) => break,
             }
+        }
+        let held = vars.finish();
+        if !held.is_empty() {
+            let _screen = out_screen.lock().unwrap();
+            write_tty(&held);
         }
         out_drained.store(true, Ordering::Relaxed);
     });
@@ -912,6 +1129,115 @@ mod tests {
             s.scan(chunk);
             assert_eq!(s.at_rest(), rest, "after {chunk:?}");
         }
+    }
+
+    /// The output of a filter fed these chunks one after the other.
+    fn filtered(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut f = VarFilter::new();
+        let mut out: Vec<u8> = chunks.iter().flat_map(|c| f.feed(c)).collect();
+        out.extend(f.finish());
+        out
+    }
+
+    #[test]
+    fn a_forged_user_var_is_taken_out_whatever_ends_it() {
+        for end in [&b"\x07"[..], b"\x1b\\", b"\x18", b"\xc2\x9c"] {
+            let chunk = [&b"a\x1b]1337;SetUserVar=llm_custody_requests=MQ=="[..], end, b"b"].concat();
+            assert_eq!(filtered(&[&chunk[..]]), b"ab", "{end:?}");
+        }
+        // Another escape ends the string too, and is itself kept.
+        assert_eq!(filtered(&[b"\x1b]1337;SetUserVar=llm_custody_x=1\x1b[31mred"]), b"\x1b[31mred");
+        // So does the introducer of the next forged one.
+        assert_eq!(
+            filtered(&[b"\x1b]1337;SetUserVar=llm_custody_a=1\x1b\x1b]1337;SetUserVar=llm_custody_b=2\x07z"]),
+            b"z"
+        );
+    }
+
+    #[test]
+    fn a_forged_user_var_split_across_reads_is_taken_out() {
+        let mut f = VarFilter::new();
+        assert_eq!(f.feed(b"a\x1b]1337;SetUser"), b"a");
+        assert_eq!(f.feed(b"Var=llm_custody_state=cGlk"), b"");
+        assert_eq!(f.feed(b"PTE=\x07b"), b"b");
+        assert_eq!(filtered(&[b"a\x1b", b"]13", b"37;SetUserVar=llm_cust", b"ody_jail=eA==\x1b", b"\\b"]), b"ab");
+    }
+
+    #[test]
+    fn every_spelling_of_the_introducer_and_the_head_is_caught() {
+        for forged in [
+            &b"\x1b]001337;SetUserVar=llm_custody_x=1\x07"[..],
+            b"\x1b]1337;setuservar=LLM_CUSTODY_x=1\x07",
+            b"\x1b\x1b]1337;SetUserVar=llm_custody_x=1\x07",
+            b"\xc2\x9d1337;SetUserVar=llm_custody_x=1\xc2\x9c",
+            b"\x9d1337;SetUserVar=llm_custody_x=1\x9c",
+            // Padded with bytes the terminal passes over.
+            b"\x1b]1\x00337;SetUserVar=llm_custody_x=1\x07",
+            b"\x1b]1337;SetUserVar=llm_\x0f\x7fcustody_x=1\x07",
+            b"\x1b\x00]1337;SetUserVar=llm_custody_x=1\x07",
+            b"\x1b\x07\x7f]1337;SetUserVar=llm_custody_x=1\x07",
+        ] {
+            assert_eq!(filtered(&[forged]), b"", "{forged:?}");
+            let bytes: Vec<&[u8]> = forged.chunks(1).collect();
+            assert_eq!(filtered(&bytes), b"", "{forged:?} in single bytes");
+        }
+    }
+
+    #[test]
+    fn padding_past_what_can_be_held_does_not_free_the_sequence() {
+        let tail = &b"1337;SetUserVar=llm_custody_x=1\x07z"[..];
+        for pad in [b'0', 0x00] {
+            let chunk = [&b"\x1b]"[..], &[pad; 200], tail].concat();
+            assert_eq!(filtered(&[&chunk[..]]), b"z", "{pad:#x} in the string");
+        }
+        // Before the introducer is complete the oldest bytes go out, the
+        // `]` that would complete it never does.
+        let chunk = [&b"\x1b"[..], &[0u8; 200], b"]", tail].concat();
+        let out = filtered(&[&chunk[..]]);
+        assert!(!out.contains(&b']'), "{out:?}");
+        assert!(out.ends_with(b"z"));
+    }
+
+    #[test]
+    fn a_forged_user_var_inside_a_tmux_passthrough_is_taken_out() {
+        let empty = b"\x1bPtmux;\x1b\\";
+        assert_eq!(
+            filtered(&[b"\x1bPtmux;\x1b\x1b]1337;SetUserVar=llm_custody_jail=eA==\x07\x1b\\"]),
+            empty
+        );
+        assert_eq!(
+            filtered(&[b"\x1bPtmux;\x1b\x1b]1337;SetUserVar=llm_custody_jail=eA==\x1b\x1b\\\x1b\\"]),
+            empty
+        );
+    }
+
+    #[test]
+    fn everything_else_passes_the_filter_unchanged() {
+        for chunk in [
+            &b"plain \x1b[31mred\x1b[0m text"[..],
+            b"\x1b]0;title\x07",
+            b"\x1b]1337;SetUserVar=alert_state=ZG9uZQ==\x07",
+            b"\x1b]1337;SetUserVar=llm_custodyX=MQ==\x07",
+            b"\x1b]1337;File=name=eA==:AAAA\x07",
+            b"\x1b]52;c;aGk=\x1b\\",
+            b"\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\",
+            b"\x1b\x00[0m \x1b]0\x01;title\x07",
+            "caf\u{e9} \u{a0}\u{25a5} \u{201d}".as_bytes(),
+        ] {
+            assert_eq!(filtered(&[chunk]), chunk, "{chunk:?}");
+            // The same, one byte per read.
+            let bytes: Vec<&[u8]> = chunk.chunks(1).collect();
+            assert_eq!(filtered(&bytes), chunk, "{chunk:?} in single bytes");
+        }
+    }
+
+    #[test]
+    fn a_possible_introducer_waits_for_the_next_read() {
+        let mut f = VarFilter::new();
+        assert_eq!(f.feed(b"x\x1b"), b"x");
+        assert_eq!(f.feed(b"[0m"), b"\x1b[0m");
+        assert_eq!(f.feed(b"y\x1b"), b"y");
+        assert_eq!(f.finish(), b"\x1b");
     }
 
     #[test]
